@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}My Cases - HEDI Web{% endblock %}
+{% block content %}
+<h1>My Cases</h1>
+
+<form method="post" action="/cases" class="form inline-form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="text" name="label" placeholder="Case label (e.g. Case 2026-07-07)" required>
+  <button type="submit">New Case</button>
+</form>
+
+<table class="table">
+  <thead><tr><th>Label</th><th>Created</th><th></th></tr></thead>
+  <tbody>
+    {% for case in cases %}
+    <tr>
+      <td>{{ case.label }}</td>
+      <td>{{ case.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+      <td><a href="/cases/{{ case.id }}">Open</a></td>
+    </tr>
+    {% else %}
+    <tr><td colspan="3">No cases yet.</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

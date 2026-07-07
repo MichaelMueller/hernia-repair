@@ -201,7 +201,7 @@ def load_directorys(main_folder, path_to_dir=None):
     return first_level
 
 
-def create_patient_directory_auto(dcm_dir,main_folder):
+def create_patient_directory_auto(dcm_dir,main_folder,patient_name=None):
     '''
     Creates the main directory of a single Patient.
 
@@ -211,6 +211,12 @@ def create_patient_directory_auto(dcm_dir,main_folder):
         Path to the directory of the .dcm datset
     main_folder: string
         Pathstring to the standard main directory
+    patient_name: string
+        If given, used directly as the directory name (sanitized) instead of
+        reading the PatientName DICOM tag. Use this for headless/non-interactive
+        callers, since a blank (but present) PatientName tag would otherwise
+        silently collapse into main_folder itself, and a missing tag would
+        otherwise block on an interactive Tk prompt.
 
     Returns
     ----------
@@ -218,20 +224,23 @@ def create_patient_directory_auto(dcm_dir,main_folder):
         Pathstring to the patients directory
     '''
 
-    # get the raw dcm files
-    files = os.listdir(dcm_dir)
-    # set patients directory
-    ds = pydicom.filereader.dcmread(f'{dcm_dir}/{files[1]}')
-    #PatientBirthDate = str(ds.PatientBirthDate)
-    if 'PatientName' in ds:
-        PatientName = str(ds.PatientName)
+    if patient_name is not None:
+        PatientName = patient_name
     else:
-        day_string = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        PatientName = f'Patient_{day_string}'
-        PatientName = askstring(title='Anonymous dataset', prompt='Enter Patient Name:', initialvalue=PatientName)
+        # get the raw dcm files
+        files = os.listdir(dcm_dir)
+        # set patients directory
+        ds = pydicom.filereader.dcmread(f'{dcm_dir}/{files[1]}')
+        #PatientBirthDate = str(ds.PatientBirthDate)
+        if 'PatientName' in ds:
+            PatientName = str(ds.PatientName)
+        else:
+            day_string = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            PatientName = f'Patient_{day_string}'
+            PatientName = askstring(title='Anonymous dataset', prompt='Enter Patient Name:', initialvalue=PatientName)
     PatientName = PatientName.replace('Ü','Ue')
     PatientName = PatientName.replace('Ä','Ae')
-    PatientName = PatientName.replace('Ö','Oe') 
+    PatientName = PatientName.replace('Ö','Oe')
     PatientName = PatientName.replace('ü','ue')
     PatientName = PatientName.replace('ä','ae')
     PatientName = PatientName.replace('ö','oe')

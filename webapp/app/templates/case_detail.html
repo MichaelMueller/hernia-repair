@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% block title %}{{ case.label }} - HEDI Web{% endblock %}
+{% block content %}
+<h1>{{ case.label }}</h1>
+<p><a href="/cases">&larr; back to my cases</a></p>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+
+<section>
+  <h2>Upload DICOM series</h2>
+  <p class="hint">
+    Files are anonymized in your browser before upload (PHI tags and private tags are
+    stripped) &mdash; this is a best-effort scrub of common identifying fields, not a
+    certified de-identification tool. Only uncompressed DICOM (Explicit/Implicit VR
+    Little Endian) is supported; export as uncompressed if upload is rejected.
+  </p>
+  <div id="dropzone" class="dropzone">
+    Drag &amp; drop DICOM files here, or
+    <input type="file" id="file-input" multiple>
+  </div>
+  <div id="upload-progress"></div>
+  <ul id="upload-log" class="log"></ul>
+</section>
+
+<section>
+  <h2>Series</h2>
+  <table class="table" id="series-table">
+    <thead>
+      <tr><th>Description</th><th>Series #</th><th>Slices</th><th>Dims</th><th>Preview</th><th>Role</th></tr>
+    </thead>
+    <tbody>
+      {% for series in series_list %}
+      <tr data-series-id="{{ series.id }}">
+        <td>{{ series.series_description or '(none)' }}</td>
+        <td>{{ series.series_number }}</td>
+        <td>{{ series.num_slices }}</td>
+        <td>{{ series.rows }}&times;{{ series.cols }}</td>
+        <td>
+          <button type="button" class="preview-btn" data-case="{{ case.id }}" data-series="{{ series.id }}"
+                  data-slices="{{ series.num_slices }}">Preview</button>
+        </td>
+        <td>
+          {% for role in ['none', 'rest', 'valsalva'] %}
+          <form method="post" action="/cases/{{ case.id }}/series/{{ series.id }}/role" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="role" value="{{ role }}">
+            <button type="submit" class="{{ 'active' if series.role == role else '' }}">{{ role }}</button>
+          </form>
+          {% endfor %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6">No series uploaded yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <div id="preview-viewer" class="preview-viewer" hidden>
+    <img id="preview-img" alt="slice preview">
+    <input type="range" id="preview-slider" min="0" value="0">
+    <span id="preview-index"></span>
+  </div>
+</section>
+
+<section>
+  <h2>Run analysis</h2>
+  <form method="post" action="/cases/{{ case.id }}/run" class="form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Threshold (mm) <input type="number" name="threshold" value="{{ default_threshold }}" required></label>
+    <button type="submit">Run</button>
+  </form>
+</section>
+
+<section>
+  <h2>Jobs</h2>
+  <table class="table" id="jobs-table">
+    <thead><tr><th>Created</th><th>Status</th><th>Result</th></tr></thead>
+    <tbody>
+      {% for job in jobs %}
+      <tr data-job-id="{{ job.id }}" data-case-id="{{ case.id }}">
+        <td>{{ job.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+        <td class="job-status">{{ job.status }}</td>
+        <td class="job-result">
+          {% if job.status == 'done' %}
+          <a href="/cases/{{ case.id }}/jobs/{{ job.id }}/result" target="_blank">View result</a>
+          {% elif job.status == 'failed' %}
+          <span class="error">{{ job.error_message }}</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="3">No jobs yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<script src="/static/js/dicom_anonymize.js"></script>
+<script src="/static/js/upload.js" data-case-id="{{ case.id }}" data-csrf-token="{{ csrf_token }}"></script>
+<script src="/static/js/job_status.js"></script>
+{% endblock %}

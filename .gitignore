@@ -4,3 +4,7 @@ config.py
 *.log
 /data/*
 !**/.gitkeep
+
+# webapp runtime data (DB, uploaded DICOMs, job logs)
+/webapp/storage/*
+!/webapp/storage/.gitkeep

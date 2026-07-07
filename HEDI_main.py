@@ -76,7 +76,8 @@ def hernia_analysis(rest=None, valsalva=None, threshold=15,
         force=False, logger=None, save_level=1,
         displacement_field=None, scaling=3,
         batch_size=None, x_scale=256, y_scale=256, z_scale=256, stride_size=32,
-        registration_iters=None, registration_inv_iter=50):
+        registration_iters=None, registration_inv_iter=50,
+        patient_name=None, open_result=True):
     '''
     Parameters
     ----------
@@ -111,6 +112,19 @@ def hernia_analysis(rest=None, valsalva=None, threshold=15,
     registration_inv_iter: int
         Number of inversion iterations for the diffeomorphic map. Lower
         values speed up registration (default: 50)
+    patient_name: string
+        If given, used directly as the result directory name instead of reading
+        the PatientName DICOM tag from rest. Use this for headless/non-interactive
+        callers (e.g. a web worker), since a blank PatientName tag would otherwise
+        silently collapse unrelated runs into the same directory.
+    open_result: boolean
+        Whether to open the combined result image in the OS image viewer when
+        done. Set to False for headless/non-interactive callers.
+
+    Returns
+    -------
+    string
+        Path to the evaluation directory containing the results
     '''
     # set the timer
     instance_start_time = datetime.now()
@@ -137,7 +151,7 @@ def hernia_analysis(rest=None, valsalva=None, threshold=15,
         os.mkdir(main_folder)
 
     # create result directories
-    first_level = hernia_helper.create_patient_directory_auto(rest, main_folder)
+    first_level = hernia_helper.create_patient_directory_auto(rest, main_folder, patient_name=patient_name)
     day_string = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     path_to_evaluation = f'{first_level}/Evaluation_{day_string}'
     os.mkdir(path_to_evaluation)
@@ -423,7 +437,10 @@ def hernia_analysis(rest=None, valsalva=None, threshold=15,
     # save image in evaluation directory
     path_to_result = f'{path_to_evaluation}/Combined_Results.png'
     plt.imsave(path_to_result, combined_img, dpi=300)
-    open_file(path_to_result)
+    if open_result:
+        open_file(path_to_result)
+
+    return path_to_evaluation
 
 ###############################################################################
 # Main Loop

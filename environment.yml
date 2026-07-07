@@ -243,3 +243,11 @@ dependencies:
     - pyqtchart==5.12
     - pyqtwebengine==5.12.1
     - biomedisa==25.7.1
+    # webapp/ (see webapp/requirements.txt)
+    - fastapi
+    - uvicorn[standard]
+    - sqlmodel
+    - bcrypt
+    - python-multipart
+    - jinja2
+    - itsdangerous

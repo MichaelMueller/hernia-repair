@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Admin - Settings{% endblock %}
+{% block content %}
+<h1>Pipeline settings</h1>
+<p class="hint">These are the defaults used for every analysis job. Regular users only choose a per-case threshold.</p>
+<form method="post" action="/admin/settings/save" class="form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  {% for key, value in settings.items() %}
+  <label>{{ key }} <input type="text" name="{{ key }}" value="{{ value }}"></label>
+  {% endfor %}
+  <button type="submit">Save</button>
+</form>
+<p><a href="/admin/users">Users</a> &middot; <a href="/admin/jobs">All jobs</a></p>
+{% endblock %}

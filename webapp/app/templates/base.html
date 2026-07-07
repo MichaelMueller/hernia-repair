@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{% block title %}HEDI Web{% endblock %}</title>
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/cases">HEDI Web</a>
+    <nav>
+      {% if current_user is defined and current_user %}
+        <a href="/cases">My Cases</a>
+        {% if current_user.is_admin %}
+          <a href="/admin/users">Admin</a>
+        {% endif %}
+        <form method="post" action="/logout" class="inline-form">
+          <button type="submit">Log out</button>
+        </form>
+      {% else %}
+        <a href="/login">Log in</a>
+        <a href="/register">Register</a>
+      {% endif %}
+    </nav>
+  </header>
+  <main class="container">
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>
