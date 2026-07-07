@@ -92,11 +92,16 @@ def CreateVTK(path_to_save=None, mode='labels', image=None,
     the torso between Rest and Valsalva or the strain of the displacment.
     '''
 
-    # reduce image size to displacement array
+    # reduce image size to displacement array (rest and valsalva scans can
+    # differ in slice count as well as in-plane matrix size)
     if mode=='displacement':
-        image = np.copy(image[:displacement_array.shape[0]])
+        image = np.copy(image[:displacement_array.shape[0],
+                               :displacement_array.shape[1],
+                               :displacement_array.shape[2]])
     elif mode=='strain':
-        image = np.copy(image[:outward_field.shape[0]])
+        image = np.copy(image[:outward_field.shape[0],
+                               :outward_field.shape[1],
+                               :outward_field.shape[2]])
 
     # get image dims
     zsh, ysh, xsh = image.shape
@@ -162,9 +167,9 @@ def CreateVTK(path_to_save=None, mode='labels', image=None,
             # find corresponding location of forward strain
             if mode=='strain' and observation=='Valsalva':
                 tmp_centroid = np.round(centroid).astype(int)
-                z_index = max(min(tmp_centroid[2],zsh-1),0)
-                y_index = max(min(tmp_centroid[1],ysh-1),0)
-                x_index = max(min(tmp_centroid[0],xsh-1),0)
+                z_index = max(min(tmp_centroid[2],inward_field.shape[0]-1),0)
+                y_index = max(min(tmp_centroid[1],inward_field.shape[1]-1),0)
+                x_index = max(min(tmp_centroid[0],inward_field.shape[2]-1),0)
                 centroid[2] = centroid[2] - inward_field[z_index,y_index,x_index,0] / z_spacing
                 centroid[1] = centroid[1] + inward_field[z_index,y_index,x_index,1] / y_spacing
                 centroid[0] = centroid[0] + inward_field[z_index,y_index,x_index,2] / x_spacing

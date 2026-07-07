@@ -74,7 +74,9 @@ def config_logger(name='Timer'):
 
 def hernia_analysis(rest=None, valsalva=None, threshold=15,
         force=False, logger=None, save_level=1,
-        displacement_field=None, scaling=3):
+        displacement_field=None, scaling=3,
+        batch_size=None, x_scale=256, y_scale=256, z_scale=256, stride_size=32,
+        registration_iters=None, registration_inv_iter=50):
     '''
     Parameters
     ----------
@@ -92,6 +94,23 @@ def hernia_analysis(rest=None, valsalva=None, threshold=15,
         Location of displacement field. Skips registration if specified
     scaling: int
         Scaling factor to reduce calculation time during registration
+    batch_size: int
+        Biomedisa prediction batch size. Lower it if you hit GPU OOM errors (default: auto)
+    x_scale: int
+        Biomedisa patch scaling in x (default: 256). Lower it to reduce GPU memory usage
+    y_scale: int
+        Biomedisa patch scaling in y (default: 256). Lower it to reduce GPU memory usage
+    z_scale: int
+        Biomedisa patch scaling in z (default: 256). Lower it to reduce GPU memory usage
+    stride_size: int
+        Biomedisa patch stride size, 1-64 (default: 32). Higher reduces GPU memory usage
+    registration_iters: list of int
+        Iterations per registration pyramid level, coarse to fine. Lower
+        values speed up registration at the cost of accuracy
+        (default: [200,100,50,25])
+    registration_inv_iter: int
+        Number of inversion iterations for the diffeomorphic map. Lower
+        values speed up registration (default: 50)
     '''
     # set the timer
     instance_start_time = datetime.now()
@@ -198,7 +217,9 @@ def hernia_analysis(rest=None, valsalva=None, threshold=15,
         from biomedisa.features.biomedisa_helper import save_data
         observation_dict[observation]['labels'] = deep_learning(observation_dict[observation]['data'],
                     path_to_model=f'{config.path_names["neuralnet"]}/img_hernie.h5',
-                    predict=True)['regular']
+                    predict=True, batch_size=batch_size,
+                    x_scale=x_scale, y_scale=y_scale, z_scale=z_scale,
+                    stride_size=stride_size)['regular']
 
         # save result
         if save_level==2:
@@ -236,7 +257,8 @@ def hernia_analysis(rest=None, valsalva=None, threshold=15,
         displacement_field = hernia_helper.create_displacement_array(
             observation_dict['Rest']['mask'], observation_dict['Valsalva']['mask'],
             observation_path['Rest']['z_spacing'], observation_path['Rest']['y_spacing'],
-            observation_path['Rest']['x_spacing'], scaling)
+            observation_path['Rest']['x_spacing'], scaling,
+            registration_iters=registration_iters, registration_inv_iter=registration_inv_iter)
         
     # magnitude of the displacement field
     outward_field, inward_field = displacement_field[0], displacement_field[1]
@@ -430,6 +452,20 @@ if __name__ == "__main__":
                         help='Spcifies amount of data saved, 1=results, 2=all')
     parser.add_argument('-f','--force', action='store_true', default=False,
                         help='Force registration. Ignore differences in dimensions and voxel spacing')
+    parser.add_argument('-bs', '--batch_size', type=int, default=None,
+                        help='Biomedisa prediction batch size. Lower it if you hit GPU OOM errors (default: auto)')
+    parser.add_argument('-xs', '--x_scale', type=int, default=256,
+                        help='Biomedisa patch scaling in x. Lower it to reduce GPU memory usage')
+    parser.add_argument('-ys', '--y_scale', type=int, default=256,
+                        help='Biomedisa patch scaling in y. Lower it to reduce GPU memory usage')
+    parser.add_argument('-zs', '--z_scale', type=int, default=256,
+                        help='Biomedisa patch scaling in z. Lower it to reduce GPU memory usage')
+    parser.add_argument('-ss', '--stride_size', metavar='[1-64]', type=int, choices=range(1,65), default=32,
+                        help='Biomedisa patch stride size. Higher reduces GPU memory usage')
+    parser.add_argument('-ri', '--registration_iters', metavar='N', type=int, nargs=4, default=[200,100,50,25],
+                        help='Iterations per registration pyramid level, coarse to fine (4 values). Lower to speed up registration at the cost of accuracy')
+    parser.add_argument('-rii', '--registration_inv_iter', type=int, default=50,
+                        help='Number of inversion iterations for the diffeomorphic map. Lower to speed up registration')
     args = parser.parse_args()
 
     # define Logger for debugging

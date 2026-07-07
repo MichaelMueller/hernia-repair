@@ -3,9 +3,7 @@ import glob
 import logging
 import os
 import shutil
-import ssl
 import time
-import urllib.request
 from datetime import datetime
 from tkinter.filedialog import askdirectory
 from tkinter.simpledialog import askstring
@@ -14,6 +12,7 @@ import numpy as np
 import pydicom
 import requests
 from dateutil import tz
+from dipy.align import VerbosityLevels
 from dipy.align.imwarp import SymmetricDiffeomorphicRegistration
 from dipy.align.metrics import SSDMetric, CCMetric
 from PIL import Image, ImageDraw, ImageFont
@@ -99,8 +98,14 @@ def update_neural_nets():
         #print(t1>t2, difference, difference.days)
 
         if update or not os.path.exists(dst):
-            with urllib.request.urlopen(src,context=ssl._create_unverified_context()) as response,open(dst,'wb') as out_file:
-                shutil.copyfileobj(response,out_file)
+            response = requests.get(src, stream=True, verify=False)
+            total = int(response.headers.get('content-length', 0))
+            with open(dst, 'wb') as out_file, tqdm(
+                    desc=os.path.basename(dst), total=total,
+                    unit='B', unit_scale=True, unit_divisor=1024) as bar:
+                for chunk in response.iter_content(chunk_size=8192):
+                    out_file.write(chunk)
+                    bar.update(len(chunk))
 
 
 def load_directorys(main_folder, path_to_dir=None):
@@ -378,8 +383,9 @@ def load_mask_data(dcm_dir):
     '''
 
     if os.path.isdir(dcm_dir):
-        files = glob.glob(dcm_dir+'/**/*.dcm', recursive=True)
+        files = glob.glob(dcm_dir+'/**/*', recursive=True)
         for name in files:
+            #print(f'Loading {name}')
             try:
                 ds = pydicom.filereader.dcmread(name)
             except:
@@ -499,7 +505,7 @@ def create_strain_layer(Ux, Uy):
     return strain_magnitude
 
 
-def symmetric_registration(static,moving,dim=3):
+def symmetric_registration(static,moving,dim=3,level_iters=None,inv_iter=50):
     '''
     Create the displacement from moving to static and back,
     using symmetric diffemomorphic registration.
@@ -511,6 +517,13 @@ def symmetric_registration(static,moving,dim=3):
         Array of the valsalva mask.
     moving: nd.array
         Array of the rest Mask
+    level_iters: list of int
+        Iterations per pyramid level, coarse to fine. Fewer/lower values speed
+        up registration at the cost of accuracy (default: [200,100,50,25] for
+        dim=3, [64,32,16] for dim=2)
+    inv_iter: int
+        Number of inversion iterations for the diffeomorphic map. Lower values
+        speed up registration (default: 50)
 
     Returns
     --------
@@ -518,14 +531,28 @@ def symmetric_registration(static,moving,dim=3):
     inward_field: nd.array of shape [Y|X]
     '''
 
+    # make dipy's own progress messages ("Optimizing level X", per-iteration
+    # residual error, ...) visible on the console instead of being silently
+    # dropped by the unconfigured root logger
+    dipy_logger = logging.getLogger('dipy')
+    if not dipy_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter('[Registration] %(message)s'))
+        dipy_logger.addHandler(handler)
+    dipy_logger.setLevel(logging.INFO)
+
     # initialize the symmetric diffeomoprphic registration
     if dim==2:
         metric = SSDMetric(dim = dim, smooth = 6, inner_iter = 10 )
         #metric = CCMetric(dim = 2,  sigma_diff = 2, radius= 4 )
-        sdr = SymmetricDiffeomorphicRegistration(metric, level_iters=[64, 32, 16])
+        sdr = SymmetricDiffeomorphicRegistration(metric, level_iters=level_iters or [64, 32, 16])
     elif dim==3:
         metric = SSDMetric(dim)
-        sdr = SymmetricDiffeomorphicRegistration(metric, level_iters=[200, 100, 50, 25], inv_iter=50)
+        sdr = SymmetricDiffeomorphicRegistration(metric, level_iters=level_iters or [200, 100, 50, 25], inv_iter=inv_iter)
+
+    # DIAGNOSE prints a line per iteration (level, iter, residual errors),
+    # so hangs vs. genuine progress become visible
+    sdr.verbosity = VerbosityLevels.DIAGNOSE
 
     mapping = sdr.optimize(static,moving)
     if mapping.is_inverse:
@@ -582,7 +609,7 @@ def create_displacement_layer(displacement_field, mode, y_shape=512, x_shape=512
 
 def create_displacement_array(rest=None, valsalva=None,
         z_spacing=None, y_spacing=None, x_spacing=None,
-        scaling=3):
+        scaling=3, registration_iters=None, registration_inv_iter=50):
     '''
     Create the 3-D displacement and strain arrays.
     Saves them to the given paths.
@@ -591,6 +618,13 @@ def create_displacement_array(rest=None, valsalva=None,
     ----------
     path_dict: dict of dict of string
         A patients path dictionary
+    registration_iters: list of int
+        Iterations per registration pyramid level, coarse to fine. Lower
+        values speed up registration at the cost of accuracy (default:
+        [200,100,50,25])
+    registration_inv_iter: int
+        Number of inversion iterations for the diffeomorphic map. Lower
+        values speed up registration (default: 50)
     '''
 
     # get shapes of the masks
@@ -610,7 +644,8 @@ def create_displacement_array(rest=None, valsalva=None,
     valsalva = np.pad(valsalva,((10,10),(10,10),(10,10)),constant_values=0)
 
     # start registration
-    outward_field, inward_field = symmetric_registration(valsalva, rest)
+    outward_field, inward_field = symmetric_registration(valsalva, rest,
+        level_iters=registration_iters, inv_iter=registration_inv_iter)
 
     # remove buffer
     outward_field = np.copy(outward_field[10:-10,10:-10,10:-10])
@@ -657,7 +692,9 @@ def get_displacement_dims(observation_dict, observation_paths, threshold):
     # get the largest CC 
     mask = observation_dict['mask']
     displacement = observation_dict['displacement_array']
-    mask = np.copy(mask[:displacement.shape[0]])
+    mask = np.copy(mask[:displacement.shape[0],
+                        :displacement.shape[1],
+                        :displacement.shape[2]])
     displacement = displacement >= threshold
     displacement[mask==0] = 0
     components = label(displacement)
