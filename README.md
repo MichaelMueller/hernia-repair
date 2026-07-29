@@ -119,6 +119,15 @@ Run HEDI:
 python "%Userprofile%\git\hernia-repair\HEDI_main.py" --rest=C:\Users\%USERNAME%\Downloads\test_patient\rest --valsalva=C:\Users\%USERNAME%\Downloads\test_patient\valsalva
 ```
 
+Instead of individual flags, all options can be given via a YAML config file with `-c`/`--config` (any flag also passed on the command line takes priority over the config file; relative paths inside the config resolve against the config file's own directory). See [`demo_config.yaml`](demo_config.yaml) for the full list of options, including an alternative to `--rest`/`--valsalva`: point `base_dir` at one unsorted directory and pick the two series out of it by `rest_series`/`valsalva_series` (a `SeriesInstanceUID` for an exact match, or a `SeriesDescription` substring for a first-match lookup):
+```
+python HEDI_main.py --config demo_config.yaml
+```
+
+By default, results are stored under the directory configured in `config.py`/`config_base.py`; pass `-o`/`--output_dir` (or `output_dir:` in the config) to use a different location for a single run instead.
+
+For a GUI wrapper: pass `-sf`/`--status_file PATH` (or `status_file:` in the config) to have HEDI write machine-readable JSON progress to that file at least every 3 seconds (stage key, translatable message, overall percent, done/error, plus per-stage and overall runtime) — see the `status_file` section of [`demo_config.yaml`](demo_config.yaml) for the exact schema.
+
 ## Authors
 * **Philipp D. Lösel**
 * **Jacob J. Relle**

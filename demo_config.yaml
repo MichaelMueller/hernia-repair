@@ -1,0 +1,169 @@
+# Demo config for HEDI_main.py (--config / -c).
+#
+# CLI flags override values given here; values given here override the
+# built-in defaults (see DEFAULT_PARAMS in HEDI_main.py).
+#
+#   python HEDI_main.py --config demo_config.yaml
+#
+# rest/valsalva/base_dir/displacement_field may be relative paths -- they
+# then resolve against THIS FILE's own directory, not the current working
+# directory, so a config can be dropped next to a patient's data (e.g.
+# data/<PatientName>/config.yaml) and stay portable. Absolute paths work
+# as usual.
+#
+# There are two ways to point HEDI at the Rest/Valsalva series -- use ONE of
+# them (option A takes priority if both are present):
+#
+# Option A: point directly at two flat directories, each containing exactly
+# one series' .dcm files (same as -r/-v on the command line).
+rest: "Rest_Series"
+valsalva: "Valsalva_Series"
+
+# Option B: point at one unsorted base directory (e.g. a raw export
+# containing an entire study, series mixed together) and pick the Rest/
+# Valsalva series out of it by SeriesInstanceUID (exact match) or by a
+# substring of SeriesDescription (first match wins, case-insensitive).
+# Uncomment these and comment out `rest`/`valsalva` above to use it.
+# base_dir: "raw_export"
+# rest_series: "Abdomen nativ"       # SeriesDescription substring, or:
+# valsalva_series: "1.2.840.10008.5.1.4.1.1.2.1234567890"  # exact SeriesInstanceUID
+
+# Optional: skip registration entirely by reusing a previously computed
+# displacement field (a .tif written by an earlier run's Archive_for_Debugging).
+# displacement_field: "Archive_for_Debugging_2026-01-01_12-00-00/displacement_field.tif"
+
+# output_dir (optional, path):
+# Where results are stored, as {output_dir}/{patient}/Evaluation_*/ and
+# Archive_for_Debugging_*/. Overrides config.path_names['main'] (config.py /
+# config_base.py) for this run only -- leave unset to use that configured
+# default. Also relocates the series cache used by base_dir/rest_series/
+# valsalva_series resolution (option B above) under {output_dir}/_series_cache.
+# output_dir: "results"
+
+# status_file (optional, path):
+# If set, HEDI writes machine-readable JSON progress here at least every 3
+# seconds (and immediately on every stage change), for a GUI wrapper to poll
+# instead of scraping the human-readable log. Written atomically (safe to
+# read at any time). Shape:
+#
+#   {
+#     "stage": "segmenting_labels",   // stable key -- look this up in your
+#                                      // own translation table, don't parse
+#                                      // `message` for meaning
+#     "message": "Segmenting labels", // English fallback/debug text
+#     "observation": "rest" | "valsalva" | null,
+#     "overall_percent": 42,          // 0-100 across the WHOLE run,
+#                                      // stage-level granularity (see note
+#                                      // below -- not a smooth/linear
+#                                      // progress signal within a stage)
+#     "done": false,                  // true once finished (success OR error)
+#     "error": null,                  // str(exception) if the run failed
+#     "started_at": "2026-07-29T12:00:00Z",   // UTC, run start
+#     "updated_at": "2026-07-29T12:05:23Z",   // UTC; check freshness to
+#                                               // detect a hung/crashed
+#                                               // process, not just `done`
+#     "runtime_seconds": 323.4,        // elapsed since the run started
+#     "stage_started_at": "2026-07-29T12:02:10Z",  // UTC, current stage start
+#     "stage_runtime_seconds": 193.2,  // elapsed since the CURRENT stage began
+#     "stage_durations": {             // completed stages' durations (seconds),
+#       "loading_data": 4.1,           // filled in as each stage finishes --
+#       "segmenting_labels": 185.0     // absent until a stage completes
+#     }
+#   }
+#
+# The file is written immediately once HEDI starts (stage: "starting"), even
+# before rest/valsalva are resolved, so a GUI never sees a missing/stale file
+# while that happens -- resolving base_dir/rest_series/valsalva_series (a
+# recursive DICOM scan) can itself take a while. Possible `stage` values, in
+# order: starting, [resolving_series -- only when using base_dir + rest_series/
+# valsalva_series], [waiting_for_user_input -- only in the interactive/no-args
+# mode, while the directory-picker dialogs are open], loading_data,
+# segmenting_labels, creating_masks, calculating_registration,
+# creating_meshes, creating_screenshots, annotating_images,
+# arranging_results, done -- see hernia_helper.STAGE_PROGRESS for the exact
+# percent ranges each of the pipeline stages covers.
+# There is no finer-than-stage progress signal available (biomedisa's
+# segmentation and dipy's registration don't expose per-iteration
+# callbacks), so `overall_percent` jumps between a fixed set of values
+# rather than advancing smoothly -- the heartbeat guarantees the file
+# updates (and runtime_seconds/stage_runtime_seconds advance) at least
+# every 3 seconds regardless, so a GUI can still show liveness.
+# status_file: "status.json"
+
+# --- pipeline parameters (all optional; shown values are the defaults) ---
+
+# threshold (mm, integer, no hard limit -- default 15):
+# Cutoff on the computed Rest<->Valsalva displacement magnitude (mm) used to
+# flag/color "unstable" areas of the abdominal wall in the output
+# visualization. Higher = stricter (fewer/smaller areas flagged as
+# unstable); lower = more sensitive (more/larger areas flagged). This is a
+# visualization cutoff, not a diagnostic recommendation -- for what value is
+# appropriate in a given clinical context, consult Regulatory Affairs /
+# Quality Management, not this file.
+threshold: 15
+
+# force (true/false -- default false):
+# Rest and Valsalva are expected to have matching slice thickness, pixel
+# spacing, and slice count; a mismatch normally pauses for interactive
+# confirmation before continuing anyway. `force: true` skips that check
+# (results become less reliable the larger the mismatch). Effectively
+# always true for non-interactive callers such as the web app's worker.
+force: false
+
+# save_level (1 or 2 -- default 1):
+# 1 = save only the final results (Combined_Results.png and friends).
+# 2 = also save intermediate/debug data (segmentation labels, masks,
+# raw displacement/strain arrays, VTK meshes) -- considerably more disk
+# space and somewhat more time, useful mainly for troubleshooting.
+save_level: 1
+
+# scaling (mm per voxel, positive number -- default 3):
+# Before registration, the Rest/Valsalva masks are resampled to this
+# isotropic voxel size in mm (e.g. scaling=3 means registration runs on a
+# ~3mm/voxel grid, regardless of the scan's native resolution). Lower =
+# finer grid = slower and more memory, but a more precise registration;
+# higher = coarser grid = faster but less precise. scaling=1 approaches the
+# scan's native resolution and can be very slow for a typical CT volume.
+scaling: 3
+
+# batch_size (positive integer, or null -- default null/auto):
+# How many patches biomedisa's neural network predicts on at once. null
+# lets biomedisa pick automatically based on available GPU memory. Set a
+# small explicit value (e.g. 1-4) if you hit a GPU out-of-memory error;
+# higher values use more GPU memory and can be somewhat faster.
+batch_size: null
+
+# x_scale / y_scale / z_scale (voxels, positive integers -- default 256 each):
+# Size biomedisa resizes each axis to internally before running prediction
+# patches over it. 256 is biomedisa's own default and matches the
+# resolution the bundled neural net (img_hernie.h5) was trained on,
+# so only lower these (e.g. to 128 or 192) if you are hitting GPU memory
+# limits -- doing so trades segmentation detail for lower memory use.
+x_scale: 256
+y_scale: 256
+z_scale: 256
+
+# stride_size (integer, 1-64 -- default 32):
+# Step size between neighboring prediction patches. Lower = more overlap
+# between patches = smoother, more accurate stitching at patch boundaries,
+# but slower and more GPU memory; higher = less overlap = faster and less
+# memory, but more risk of visible seams between patches in the result.
+stride_size: 32
+
+# registration_iters (exactly 4 integers, coarse to fine -- default
+# [200, 100, 50, 25]):
+# Optimization iterations for each of the 4 image-pyramid levels the
+# diffeomorphic registration runs through, from coarsest/lowest-resolution
+# (first value) to finest/full-resolution (last value). Coarse levels are
+# cheap per iteration so can afford more of them; fine levels are
+# expensive per iteration. Lowering any value speeds up registration at
+# the cost of how well it converges (a less accurate displacement field);
+# raising them improves convergence at the cost of runtime.
+registration_iters: [200, 100, 50, 25]
+
+# registration_inv_iter (positive integer -- default 50):
+# Iterations used to numerically invert the diffeomorphic map (needed to
+# get both the Rest->Valsalva and Valsalva->Rest displacement fields out
+# of one registration). Lower = faster but a less accurate inverse map;
+# higher = slower but more accurate.
+registration_inv_iter: 50

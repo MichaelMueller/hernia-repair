@@ -18,6 +18,7 @@ import subprocess
 import matplotlib.pyplot as plt
 import numpy as np
 import argparse
+import yaml
 from tifffile import imread
 
 try:
@@ -30,6 +31,24 @@ import hernia_helper
 
 consol_width = 120
 
+# True defaults for the tunable hernia_analysis() parameters (excluding
+# rest/valsalva/displacement_field, which are data locations rather than
+# tuning knobs). A YAML config (--config) overrides these; an explicitly
+# passed CLI flag overrides the config file.
+DEFAULT_PARAMS = {
+    'threshold': 15,
+    'force': False,
+    'save_level': 1,
+    'scaling': 3,
+    'batch_size': None,
+    'x_scale': 256,
+    'y_scale': 256,
+    'z_scale': 256,
+    'stride_size': 32,
+    'registration_iters': [200, 100, 50, 25],
+    'registration_inv_iter': 50,
+}
+
 def update_neural_network():
     try:
         network_folder = config.path_names['neuralnet']
@@ -39,6 +58,15 @@ def update_neural_network():
     except:
         print(f'{"Could not update neural network! Check your internet connection.":^{consol_width}}\n')
         print(f'{"Starting with the old one.":^{consol_width}}\n\n')
+
+def resolve_config_relative_path(config_dir, path):
+    '''Relative paths inside a --config YAML resolve against the config
+    file's own directory (so a config can sit next to its patient data and
+    be portable), not against the current working directory. Absolute
+    paths are returned unchanged.'''
+    if not path or os.path.isabs(path):
+        return path
+    return os.path.normpath(os.path.join(config_dir, path))
 
 def timedelta(start_time):
     delta = datetime.now() - start_time
@@ -77,7 +105,8 @@ def hernia_analysis(rest=None, valsalva=None, threshold=15,
         displacement_field=None, scaling=3,
         batch_size=None, x_scale=256, y_scale=256, z_scale=256, stride_size=32,
         registration_iters=None, registration_inv_iter=50,
-        patient_name=None, open_result=True):
+        patient_name=None, open_result=True,
+        output_dir=None, status_file=None, status_reporter=None):
     '''
     Parameters
     ----------
@@ -86,15 +115,23 @@ def hernia_analysis(rest=None, valsalva=None, threshold=15,
     valsalva: string
         Location of Valsalva directory containing dicom files
     threshold: int
-        Threshold indicating high displacement of the abdominal wall
+        Displacement cutoff in mm for flagging an unstable abdominal wall
+        area in the output visualization (default: 15). Higher = stricter
+        (fewer/smaller areas flagged), lower = more sensitive. A
+        visualization cutoff, not a diagnostic recommendation.
     force: boolean
         Force registration. Ignore differences in dimensions and voxel spacing
     save_level: int
-        Spcifies amount of data saved, 1=results, 2=all
+        Amount of data saved: 1=final results only, 2=also intermediate/
+        debug data (segmentation labels, masks, displacement/strain arrays,
+        VTK meshes) -- more disk space and time (default: 1)
     displacement_field: string
         Location of displacement field. Skips registration if specified
     scaling: int
-        Scaling factor to reduce calculation time during registration
+        Target isotropic voxel size in mm the Rest/Valsalva masks are
+        resampled to before registration (default: 3). Higher = coarser
+        grid, faster, less precise; lower = finer grid, slower, more
+        precise; scaling=1 approaches the scan's native resolution.
     batch_size: int
         Biomedisa prediction batch size. Lower it if you hit GPU OOM errors (default: auto)
     x_scale: int
@@ -120,12 +157,76 @@ def hernia_analysis(rest=None, valsalva=None, threshold=15,
     open_result: boolean
         Whether to open the combined result image in the OS image viewer when
         done. Set to False for headless/non-interactive callers.
+    output_dir: string
+        Where results are stored, as {output_dir}/{patient_name}/Evaluation_*
+        and Archive_for_Debugging_*. Overrides config.path_names['main']
+        (config.py / config_base.py) for this run only; leave unset to use
+        that configured default.
+    status_file: string
+        If given, a JSON file that is written to at least every 3 seconds
+        (and immediately on every stage change) with the pipeline's current
+        machine-readable progress -- {stage, message, observation,
+        overall_percent, done, error, started_at, updated_at,
+        runtime_seconds, stage_started_at, stage_runtime_seconds,
+        stage_durations}. See hernia_helper.StatusReporter and
+        STAGE_PROGRESS for the exact shape and the list of `stage` keys a
+        GUI can look up its own localized text for. `overall_percent` is
+        stage-level (see STAGE_PROGRESS), not a true smooth percentage;
+        `runtime_seconds`/`stage_runtime_seconds` are wall-clock elapsed
+        time and `stage_durations` fills in as each stage completes. Unset
+        disables this entirely (no file, no background thread). Ignored if
+        `status_reporter` is given.
+    status_reporter: hernia_helper.StatusReporter
+        An already-constructed StatusReporter to reuse instead of creating
+        a new one from `status_file`. Lets a caller start reporting
+        progress -- and the overall runtime clock -- before this function
+        is even called, e.g. while HEDI_main.py's CLI entry point is still
+        resolving --base_dir/--rest_series/--valsalva_series into concrete
+        directories (which can itself take a while and would otherwise
+        leave the status file missing/stale until that finishes).
 
     Returns
     -------
     string
         Path to the evaluation directory containing the results
     '''
+    if logger is None:
+        logger = config_logger()
+
+    reporter = status_reporter or hernia_helper.StatusReporter(status_file)
+    progress_handler = hernia_helper.StageProgressHandler(reporter)
+    logger.addHandler(progress_handler)
+    try:
+        result = _run_hernia_analysis(
+            rest=rest, valsalva=valsalva, threshold=threshold,
+            force=force, logger=logger, save_level=save_level,
+            displacement_field=displacement_field, scaling=scaling,
+            batch_size=batch_size, x_scale=x_scale, y_scale=y_scale, z_scale=z_scale,
+            stride_size=stride_size, registration_iters=registration_iters,
+            registration_inv_iter=registration_inv_iter,
+            patient_name=patient_name, open_result=open_result,
+            output_dir=output_dir,
+        )
+    except Exception as exc:
+        reporter.close(done=True, error=str(exc))
+        raise
+    else:
+        reporter.update(stage='done', message='Done', overall_percent=100)
+        reporter.close(done=True)
+        return result
+    finally:
+        logger.removeHandler(progress_handler)
+
+
+def _run_hernia_analysis(rest=None, valsalva=None, threshold=15,
+        force=False, logger=None, save_level=1,
+        displacement_field=None, scaling=3,
+        batch_size=None, x_scale=256, y_scale=256, z_scale=256, stride_size=32,
+        registration_iters=None, registration_inv_iter=50,
+        patient_name=None, open_result=True, output_dir=None):
+    '''The actual pipeline; see hernia_analysis() above for parameter docs.
+    Kept as a separate function so hernia_analysis() can wrap it in a
+    try/except that always closes out the StatusReporter cleanly.'''
     # set the timer
     instance_start_time = datetime.now()
 
@@ -145,10 +246,9 @@ def hernia_analysis(rest=None, valsalva=None, threshold=15,
     observation_dict['Rest']['data'], observation_dict['Rest']['header'] = hernia_helper.load_mask_data(rest)
     observation_dict['Valsalva']['data'], observation_dict['Valsalva']['header'] = hernia_helper.load_mask_data(valsalva)
 
-    # main directory
-    main_folder = config.path_names['main']
-    if not os.path.exists(main_folder):
-        os.mkdir(main_folder)
+    # main directory (output_dir overrides the configured default for this run)
+    main_folder = output_dir or config.path_names['main']
+    os.makedirs(main_folder, exist_ok=True)
 
     # create result directories
     first_level = hernia_helper.create_patient_directory_auto(rest, main_folder, patient_name=patient_name)
@@ -449,41 +549,100 @@ def hernia_analysis(rest=None, valsalva=None, threshold=15,
 if __name__ == "__main__":
 
     # initialize arguments
-    parser = argparse.ArgumentParser(description='HEDI: Hernia Evaluation, Detection, and Imaging',
-             formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    # (not ArgumentDefaultsHelpFormatter: most defaults below are `None`
+    # sentinels used to detect "not passed on the CLI" -- see the config
+    # merge below -- the *effective* default is spelled out in each help
+    # string instead, where relevant)
+    parser = argparse.ArgumentParser(description='HEDI: Hernia Evaluation, Detection, and Imaging')
 
     # optional arguments
+    parser.add_argument('-c', '--config', type=str, metavar='PATH', default=None,
+                        help='Path to a YAML config file (see demo_config.yaml). '
+                             'CLI flags override values from the config file.')
     parser.add_argument('-r','--rest', type=str, metavar='PATH', default=None,
                         help='Location of Rest directory containing dicom files')
     parser.add_argument('-v','--valsalva', type=str, metavar='PATH', default=None,
                         help='Location of Valsalva directory containing dicom files')
+    parser.add_argument('-bd', '--base_dir', type=str, metavar='PATH', default=None,
+                        help='Unsorted base directory to search for the Rest/Valsalva series in '
+                             '(used together with --rest_series/--valsalva_series instead of -r/-v)')
+    parser.add_argument('-rs', '--rest_series', type=str, metavar='UID_OR_TEXT', default=None,
+                        help='SeriesInstanceUID (exact) or SeriesDescription (first substring match) '
+                             'identifying the Rest series within --base_dir')
+    parser.add_argument('-vs', '--valsalva_series', type=str, metavar='UID_OR_TEXT', default=None,
+                        help='SeriesInstanceUID (exact) or SeriesDescription (first substring match) '
+                             'identifying the Valsalva series within --base_dir')
     parser.add_argument('-df','--displacement_field', type=str, metavar='PATH', default=None,
                         help='Location of displacement field. Skips registration if specified')
+    parser.add_argument('-o', '--output_dir', type=str, metavar='PATH', default=None,
+                        help="Where to store results, as {output_dir}/{patient}/Evaluation_*. "
+                             "Overrides config.path_names['main'] for this run only")
+    parser.add_argument('-sf', '--status_file', type=str, metavar='PATH', default=None,
+                        help='Write machine-readable JSON progress here at least every 3 seconds '
+                             '(stage key, message, observation, overall_percent, done, error, '
+                             'started_at/updated_at, runtime_seconds, stage_durations, ...) '
+                             '-- see hernia_helper.STAGE_PROGRESS for the stage keys. Unset disables this.')
     parser.add_argument('-dd','--dicom_data', type=str, metavar='PATH', default=None,
                         help='Location of unstructured dicom data')
-    parser.add_argument('-t', '--threshold', type=int, default=15,
-                        help='Threshold indicating high displacement of the abdominal wall')
-    parser.add_argument('-s', '--scaling', type=int, default=3,
-                        help='Scaling factor to reduce calculation time during registration')
-    parser.add_argument('-sl', '--save_level', type=int, default=1,
-                        help='Spcifies amount of data saved, 1=results, 2=all')
-    parser.add_argument('-f','--force', action='store_true', default=False,
+    parser.add_argument('-t', '--threshold', type=int, default=None,
+                        help='Displacement cutoff in mm for flagging an unstable abdominal wall area; '
+                             f'higher = stricter, lower = more sensitive (default: {DEFAULT_PARAMS["threshold"]})')
+    parser.add_argument('-s', '--scaling', type=int, default=None,
+                        help='Target isotropic voxel size in mm the Rest/Valsalva masks are resampled to '
+                             'before registration; higher = coarser/faster, lower = finer/slower '
+                             f'(default: {DEFAULT_PARAMS["scaling"]})')
+    parser.add_argument('-sl', '--save_level', type=int, default=None,
+                        help=f'Amount of data saved: 1=final results only, 2=also intermediate/debug data (default: {DEFAULT_PARAMS["save_level"]})')
+    parser.add_argument('-f','--force', action='store_true', default=None,
                         help='Force registration. Ignore differences in dimensions and voxel spacing')
     parser.add_argument('-bs', '--batch_size', type=int, default=None,
                         help='Biomedisa prediction batch size. Lower it if you hit GPU OOM errors (default: auto)')
-    parser.add_argument('-xs', '--x_scale', type=int, default=256,
-                        help='Biomedisa patch scaling in x. Lower it to reduce GPU memory usage')
-    parser.add_argument('-ys', '--y_scale', type=int, default=256,
-                        help='Biomedisa patch scaling in y. Lower it to reduce GPU memory usage')
-    parser.add_argument('-zs', '--z_scale', type=int, default=256,
-                        help='Biomedisa patch scaling in z. Lower it to reduce GPU memory usage')
-    parser.add_argument('-ss', '--stride_size', metavar='[1-64]', type=int, choices=range(1,65), default=32,
-                        help='Biomedisa patch stride size. Higher reduces GPU memory usage')
-    parser.add_argument('-ri', '--registration_iters', metavar='N', type=int, nargs=4, default=[200,100,50,25],
-                        help='Iterations per registration pyramid level, coarse to fine (4 values). Lower to speed up registration at the cost of accuracy')
-    parser.add_argument('-rii', '--registration_inv_iter', type=int, default=50,
-                        help='Number of inversion iterations for the diffeomorphic map. Lower to speed up registration')
+    parser.add_argument('-xs', '--x_scale', type=int, default=None,
+                        help=f'Biomedisa patch scaling in x. Lower it to reduce GPU memory usage (default: {DEFAULT_PARAMS["x_scale"]})')
+    parser.add_argument('-ys', '--y_scale', type=int, default=None,
+                        help=f'Biomedisa patch scaling in y. Lower it to reduce GPU memory usage (default: {DEFAULT_PARAMS["y_scale"]})')
+    parser.add_argument('-zs', '--z_scale', type=int, default=None,
+                        help=f'Biomedisa patch scaling in z. Lower it to reduce GPU memory usage (default: {DEFAULT_PARAMS["z_scale"]})')
+    parser.add_argument('-ss', '--stride_size', metavar='[1-64]', type=int, choices=range(1,65), default=None,
+                        help='Biomedisa patch stride size; lower = more overlap/smoother stitching but '
+                             f'slower, higher = faster but more risk of visible patch seams (default: {DEFAULT_PARAMS["stride_size"]})')
+    parser.add_argument('-ri', '--registration_iters', metavar='N', type=int, nargs=4, default=None,
+                        help='Iterations per registration pyramid level, coarse to fine (4 values). '
+                             f'Lower to speed up registration at the cost of accuracy (default: {DEFAULT_PARAMS["registration_iters"]})')
+    parser.add_argument('-rii', '--registration_inv_iter', type=int, default=None,
+                        help='Number of inversion iterations for the diffeomorphic map. Lower to speed up '
+                             f'registration (default: {DEFAULT_PARAMS["registration_inv_iter"]})')
     args = parser.parse_args()
+
+    # layer config: DEFAULT_PARAMS < YAML config file < explicit CLI flags
+    yaml_config = {}
+    if args.config:
+        config_dir = os.path.dirname(os.path.abspath(args.config))
+        with open(args.config, 'r', encoding='utf-8') as config_file:
+            yaml_config = yaml.safe_load(config_file) or {}
+        # relative paths in the config resolve against the config file's own
+        # directory, not the current working directory, so a config can sit
+        # next to its patient data and stay portable
+        for path_key in ('rest', 'valsalva', 'base_dir', 'displacement_field', 'output_dir', 'status_file'):
+            if yaml_config.get(path_key):
+                yaml_config[path_key] = resolve_config_relative_path(config_dir, yaml_config[path_key])
+
+    params = dict(DEFAULT_PARAMS)
+    for key in params:
+        if key in yaml_config:
+            params[key] = yaml_config[key]
+        cli_value = getattr(args, key, None)
+        if cli_value is not None:
+            params[key] = cli_value
+
+    args.rest = args.rest or yaml_config.get('rest')
+    args.valsalva = args.valsalva or yaml_config.get('valsalva')
+    args.base_dir = args.base_dir or yaml_config.get('base_dir')
+    args.rest_series = args.rest_series or yaml_config.get('rest_series')
+    args.valsalva_series = args.valsalva_series or yaml_config.get('valsalva_series')
+    args.displacement_field = args.displacement_field or yaml_config.get('displacement_field')
+    args.output_dir = args.output_dir or yaml_config.get('output_dir')
+    args.status_file = args.status_file or yaml_config.get('status_file')
 
     # define Logger for debugging
     args.logger = config_logger()
@@ -518,21 +677,41 @@ if __name__ == "__main__":
         print('Update complete. Please restart HEDI.')
 
     else:
+        # start the status file immediately (rather than only once
+        # hernia_analysis() is called) so a GUI wrapper sees a live file
+        # right away, even while the steps below -- resolving --base_dir/
+        # --rest_series/--valsalva_series (a recursive DICOM scan) or
+        # waiting on the interactive directory dialogs -- are still running
+        status_reporter = hernia_helper.StatusReporter(args.status_file)
+
+        # resolve Rest/Valsalva directories: explicit dirs > base_dir + series
+        # selectors (UID or SeriesDescription substring) > interactive dialogs
+        if not (args.rest and args.valsalva) and args.base_dir and args.rest_series and args.valsalva_series:
+            status_reporter.update(stage='resolving_series', message='Resolving series', overall_percent=0)
+            series_cache_dir = os.path.join(args.output_dir, '_series_cache') if args.output_dir else None
+            args.rest = hernia_helper.resolve_series_directory(args.base_dir, args.rest_series, work_dir=series_cache_dir)
+            args.valsalva = hernia_helper.resolve_series_directory(args.base_dir, args.valsalva_series, work_dir=series_cache_dir)
+
         # load dicom data and build patient directory
         if not (args.rest and args.valsalva):
-            main_folder = config.path_names['main']
-            if not os.path.exists(main_folder):
-                os.mkdir(main_folder)
+            status_reporter.update(stage='waiting_for_user_input', message='Waiting for user input', overall_percent=0)
+            main_folder = args.output_dir or config.path_names['main']
+            os.makedirs(main_folder, exist_ok=True)
             first_level = hernia_helper.load_directorys(main_folder=main_folder, path_to_dir=args.dicom_data)
             args.rest = askdirectory(initialdir=first_level, title=f'Select Rest Directory')
             args.valsalva = askdirectory(initialdir=first_level, title=f'Select Valsalva Directory')
-            args.threshold = askinteger(title='Instability threshold', prompt='Threshold:', initialvalue=15)
+            params['threshold'] = askinteger(title='Instability threshold', prompt='Threshold:', initialvalue=params['threshold'])
 
         # get time to measure execution time
         total_start_time = datetime.now()
 
         # hernia analysis
-        del args.dicom_data
-        hernia_analysis(**vars(args))
+        hernia_analysis(
+            rest=args.rest, valsalva=args.valsalva,
+            displacement_field=args.displacement_field,
+            output_dir=args.output_dir, status_reporter=status_reporter,
+            logger=args.logger,
+            **params,
+        )
         args.logger.info(f'Execution time: {timedelta(total_start_time)}\n\n')
 

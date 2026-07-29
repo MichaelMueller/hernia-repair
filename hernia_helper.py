@@ -1,8 +1,10 @@
 #imports
 import glob
+import json
 import logging
 import os
 import shutil
+import threading
 import time
 from datetime import datetime
 from tkinter.filedialog import askdirectory
@@ -25,6 +27,171 @@ try:
     import config as config
 except:
     import config_base as config
+
+###############################################################################
+# Machine-readable progress reporting (--status_file)
+###############################################################################
+
+# Verbatim substrings of the stage-banner lines hernia_analysis() logs,
+# mapped to a stable machine-readable `stage` key (for a GUI's own
+# translation lookup -- never parse the English `message` for meaning) and
+# a static, duration-weighted 0-100 percent range. This is stage-level, not
+# a true percentage: no finer per-iteration hook reaches the logger passed
+# into hernia_analysis (dipy's own registration progress goes to a separate
+# stdout logger, and biomedisa's deep_learning has no progress callback), so
+# weights are a rough estimate of relative stage duration (segmentation and
+# registration dominate runtime).
+STAGE_PROGRESS = [
+    (' Loading Data ',               'loading_data',             0,   5,  'Loading data'),
+    (' Segmenting Labels ',          'segmenting_labels',        5,  45,  'Segmenting labels'),
+    (' Creating Masks ',             'creating_masks',          45,  55,  'Creating masks'),
+    (' Calculating Registration ',   'calculating_registration', 55,  80,  'Calculating registration'),
+    (' Creating Meshes ',            'creating_meshes',         80,  88,  'Creating meshes'),
+    (' Creating Screenshots ',       'creating_screenshots',     88,  93,  'Creating screenshots'),
+    (' Annotating images ',          'annotating_images',        93,  97,  'Annotating images'),
+    (' Arranging Results ',          'arranging_results',        97, 100,  'Arranging results'),
+]
+
+
+class StatusReporter:
+    '''
+    Writes machine-readable JSON progress to `path`, atomically (via a
+    temp file + os.replace), both immediately on every update() call and
+    at least every `interval` seconds via a background heartbeat thread --
+    so a GUI polling the file can tell "still running" from "stuck/dead"
+    by checking `updated_at` freshness, even during a long stage that has
+    no finer-grained progress signal to report.
+
+    Written JSON shape:
+        {
+          "stage": "segmenting_labels",   # stable key, see STAGE_PROGRESS
+          "message": "Segmenting labels", # English fallback/debug text
+          "observation": "rest" | "valsalva" | null,
+          "overall_percent": 42,           # 0-100 across the whole run,
+                                            # stage-level granularity
+          "done": false,
+          "error": null,                  # str(exception) once failed
+          "started_at": "2026-07-29T12:00:00Z",
+          "updated_at": "2026-07-29T12:05:23Z",
+          "runtime_seconds": 323.4,         # elapsed since the run started
+          "stage_started_at": "2026-07-29T12:02:10Z",
+          "stage_runtime_seconds": 193.2,    # elapsed since the CURRENT
+                                              # stage began
+          "stage_durations": {                # completed stages' durations
+            "loading_data": 4.1,               # (seconds), filled in as
+            "segmenting_labels": 185.0          # each stage finishes
+          }
+        }
+
+    Does nothing (no file, no thread) if `path` is None.
+    '''
+
+    def __init__(self, path, interval=3.0):
+        self.path = path
+        self.interval = interval
+        self._lock = threading.Lock()
+        now = time.monotonic()
+        now_iso = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+        self._start_time = now
+        self._stage_start_time = now
+        self._stage_durations = {}
+        self._state = {
+            'stage': 'starting',
+            'message': 'Starting',
+            'observation': None,
+            'overall_percent': 0,
+            'done': False,
+            'error': None,
+            'started_at': now_iso,
+            'stage_started_at': now_iso,
+        }
+        self._stop_event = threading.Event()
+        self._thread = None
+        if self.path:
+            self._write()
+            self._thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+            self._thread.start()
+
+    def update(self, stage=None, message=None, observation=None, overall_percent=None, done=None, error=None):
+        if not self.path:
+            return
+        with self._lock:
+            if stage is not None and stage != self._state['stage']:
+                # a new stage started: record how long the previous one took
+                now = time.monotonic()
+                self._stage_durations[self._state['stage']] = round(now - self._stage_start_time, 1)
+                self._stage_start_time = now
+                self._state['stage_started_at'] = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+                self._state['stage'] = stage
+            if message is not None:
+                self._state['message'] = message
+            if observation is not None:
+                self._state['observation'] = observation
+            if overall_percent is not None:
+                self._state['overall_percent'] = overall_percent
+            if done is not None:
+                self._state['done'] = done
+            if error is not None:
+                self._state['error'] = error
+            self._write_locked()
+
+    def close(self, done=True, error=None):
+        '''Stop the heartbeat thread after a final update.'''
+        if not self.path:
+            return
+        self.update(done=done, error=error)
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join(timeout=1)
+
+    def _write(self):
+        with self._lock:
+            self._write_locked()
+
+    def _write_locked(self):
+        now = time.monotonic()
+        payload = dict(self._state)
+        payload['updated_at'] = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+        payload['runtime_seconds'] = round(now - self._start_time, 1)
+        payload['stage_runtime_seconds'] = round(now - self._stage_start_time, 1)
+        payload['stage_durations'] = dict(self._stage_durations)
+        tmp_path = f'{self.path}.tmp'
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(payload, f)
+        os.replace(tmp_path, self.path)
+
+    def _heartbeat_loop(self):
+        while not self._stop_event.wait(self.interval):
+            self._write()
+
+
+class StageProgressHandler(logging.Handler):
+    '''Feeds a StatusReporter by pattern-matching STAGE_PROGRESS banners
+    logged by hernia_analysis(). Attach to the same logger passed into
+    hernia_analysis (or its default) alongside a StatusReporter.'''
+
+    def __init__(self, reporter):
+        super().__init__()
+        self.reporter = reporter
+        self._stage = None
+
+    def emit(self, record):
+        message = record.getMessage()
+        for banner, key, start, _end, label_text in STAGE_PROGRESS:
+            if banner in message:
+                self._stage = (start, _end, key, label_text)
+                self.reporter.update(stage=key, message=label_text, observation=None, overall_percent=start)
+                return
+        if self._stage is not None:
+            start, end, key, label_text = self._stage
+            if ' Processing Rest ' in message:
+                self.reporter.update(observation='rest', overall_percent=start, message=f'{label_text} — Rest')
+            elif ' Processing Valsalva ' in message:
+                self.reporter.update(
+                    observation='valsalva', overall_percent=start + (end - start) // 2,
+                    message=f'{label_text} — Valsalva',
+                )
+
 
 ###############################################################################
 # Functions for startup, dataloading and assertion_check
@@ -253,6 +420,90 @@ def create_patient_directory_auto(dcm_dir,main_folder,patient_name=None):
         os.mkdir(first_level)
 
     return first_level
+
+
+def resolve_series_directory(base_dir, series_selector, work_dir=None):
+    '''
+    Finds one DICOM series within an unsorted base directory and returns a
+    flat directory containing just that series' files, for use as the
+    `rest`/`valsalva` argument of hernia_analysis().
+
+    Scans base_dir recursively, groups files by SeriesInstanceUID, then
+    matches series_selector against each series in turn: an exact
+    SeriesInstanceUID match wins immediately; otherwise the first series
+    (in directory-scan order) whose SeriesDescription contains
+    series_selector as a case-insensitive substring is used.
+
+    Parameters
+    ----------
+    base_dir: string
+        Directory to scan recursively for .dcm files (may contain many
+        series/studies mixed together).
+    series_selector: string
+        Either a SeriesInstanceUID (exact match) or a substring of a
+        SeriesDescription (first match, case-insensitive).
+    work_dir: string
+        Where to copy the matched series' files into a flat per-series
+        directory. Defaults to a cache folder under the main results
+        directory; already-copied files are left in place, so repeated
+        calls for the same series are cheap.
+
+    Returns
+    -------
+    string
+        Path to a flat directory containing only the matched series' .dcm
+        files, named `{InstanceNumber:06d}.dcm`.
+    '''
+
+    if work_dir is None:
+        work_dir = f'{config.path_names["main"]}/_series_cache'
+    os.makedirs(work_dir, exist_ok=True)
+
+    files = glob.glob(base_dir + '/**/*', recursive=True)
+    series_files = {}
+    series_desc = {}
+    series_order = []
+
+    for path in files:
+        if not os.path.isfile(path):
+            continue
+        try:
+            ds = pydicom.filereader.dcmread(path, stop_before_pixels=True)
+        except Exception:
+            continue
+        uid = str(getattr(ds, 'SeriesInstanceUID', '') or '')
+        if not uid:
+            continue
+        if uid not in series_files:
+            series_files[uid] = []
+            series_desc[uid] = str(getattr(ds, 'SeriesDescription', '') or '')
+            series_order.append(uid)
+        instance_number = int(getattr(ds, 'InstanceNumber', len(series_files[uid]) + 1))
+        series_files[uid].append((instance_number, path))
+
+    matched_uid = series_selector if series_selector in series_files else None
+    if matched_uid is None:
+        selector_lower = series_selector.lower()
+        for uid in series_order:
+            if selector_lower in series_desc[uid].lower():
+                matched_uid = uid
+                break
+
+    if matched_uid is None:
+        raise ValueError(
+            f'No series found matching "{series_selector}" in "{base_dir}" '
+            '(checked SeriesInstanceUID for an exact match and SeriesDescription '
+            'for a substring match)'
+        )
+
+    dest_dir = os.path.join(work_dir, matched_uid)
+    os.makedirs(dest_dir, exist_ok=True)
+    for instance_number, src_path in series_files[matched_uid]:
+        dst_path = os.path.join(dest_dir, f'{instance_number:06d}.dcm')
+        if not os.path.exists(dst_path):
+            shutil.copy(src_path, dst_path)
+
+    return dest_dir
 
 
 def get_data_shape(dcm_dir):
