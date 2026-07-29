@@ -43,12 +43,35 @@ class Job(SQLModel, table=True):
     threshold: int = 15
     # 'pending' | 'running' | 'done' | 'failed'
     status: str = 'pending'
+    # approximate, stage-weighted 0-100 (see worker.py STAGE_PROGRESS)
+    progress: int = 0
+    status_message: Optional[str] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
     result_dir: Optional[str] = None
     error_message: Optional[str] = None
     log_path: Optional[str] = None
+
+
+class JobParameters(SQLModel, table=True):
+    '''
+    Snapshot of the full pipeline parameter set for one Job, taken at
+    creation time from the wizard's submitted values (themselves defaulted
+    from Setting). Kept as its own 1:1 table rather than more columns on
+    Job so later Setting changes never retroactively affect an already
+    -queued job, and Job (polled every few seconds) stays lean.
+    '''
+    job_id: int = Field(primary_key=True, foreign_key='job.id')
+    scaling: int = 3
+    batch_size: Optional[int] = None
+    x_scale: int = 256
+    y_scale: int = 256
+    z_scale: int = 256
+    stride_size: int = 32
+    registration_iters: str = '200,100,50,25'
+    registration_inv_iter: int = 50
+    save_level: int = 1
 
 
 class Setting(SQLModel, table=True):

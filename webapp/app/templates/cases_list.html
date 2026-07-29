@@ -1,26 +1,55 @@
 {% extends "base.html" %}
 {% block title %}My Cases - HEDI Web{% endblock %}
+{% block page_title %}My Cases{% endblock %}
 {% block content %}
-<h1>My Cases</h1>
+<div class="section-header">
+  <h1 class="visually-hidden">My Cases</h1>
+  <a class="button-link button-link--primary" href="/cases/new">
+    <svg class="icon"><use href="#icon-plus"/></svg>
+    New Case
+  </a>
+</div>
 
-<form method="post" action="/cases" class="form inline-form">
-  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <input type="text" name="label" placeholder="Case label (e.g. Case 2026-07-07)" required>
-  <button type="submit">New Case</button>
-</form>
-
-<table class="table">
-  <thead><tr><th>Label</th><th>Created</th><th></th></tr></thead>
+<table class="table" id="jobs-table">
+  <thead><tr><th>Label</th><th>Created</th><th>Status</th><th></th></tr></thead>
   <tbody>
-    {% for case in cases %}
-    <tr>
+    {% for row in rows %}
+    {% set case = row.case %}
+    {% set job = row.job %}
+    <tr {% if job %}data-job-id="{{ job.id }}" data-case-id="{{ case.id }}"{% endif %}>
       <td>{{ case.label }}</td>
-      <td>{{ case.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
-      <td><a href="/cases/{{ case.id }}">Open</a></td>
+      <td class="mono">{{ case.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+      <td>
+        {% if job %}
+        <span class="job-status">{{ job.status }}</span>
+        {% if job.status in ('pending', 'running') %}
+        <md-linear-progress class="job-progress" value="{{ job.progress / 100 }}"></md-linear-progress>
+        <span class="job-status-message hint">{{ job.status_message or '' }}</span>
+        {% elif job.status == 'failed' %}
+        <span class="error">{{ job.error_message }}</span>
+        {% endif %}
+        {% else %}
+        <span class="draft-badge">Draft &middot; {{ row.series_count }} series uploaded</span>
+        {% endif %}
+      </td>
+      <td>
+        {% if job %}
+        <a class="button-link" href="/cases/{{ case.id }}">Open</a>
+        {% else %}
+        <a class="button-link" href="/cases/{{ case.id }}/wizard">Resume</a>
+        <form method="post" action="/cases/{{ case.id }}/delete" class="inline-form"
+              onsubmit="return confirm('Delete this draft case and its uploaded series?');">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <md-text-button type="submit">Delete</md-text-button>
+        </form>
+        {% endif %}
+      </td>
     </tr>
     {% else %}
-    <tr><td colspan="3">No cases yet.</td></tr>
+    <tr><td colspan="4">No cases yet.</td></tr>
     {% endfor %}
   </tbody>
 </table>
+
+<script src="/static/js/job_status.js"></script>
 {% endblock %}

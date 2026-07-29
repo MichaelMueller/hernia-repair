@@ -1,9 +1,12 @@
 # HEDI Web
 
-A browser-based front end for HEDI: user accounts, DICOM upload with
-browser-side anonymization, series preview and Rest/Valsalva selection, and
-asynchronous analysis via a separate worker process. Admins manage users and
-pipeline defaults.
+A browser-based front end for HEDI: user accounts, DICOM upload (single files
+or whole folders, drag-and-drop) with browser-side anonymization and a
+pre-upload preview/confirm step, series preview and Rest/Valsalva selection
+with a side-by-side compare viewer, asynchronous analysis via a separate
+worker process with a live progress bar, and downloadable/inline-viewable
+results. Admins manage users and pipeline defaults. UI is Material 3, themed
+from mbits' brand colors.
 
 ## Setup
 
@@ -62,3 +65,12 @@ sessions) is generated every time the app starts.
   (no `--workers>1`) and only run one `worker.py` instance at a time.
 - Runtime data (`app.db`, uploaded DICOMs, job logs) lives under
   `webapp/storage/`, which is gitignored.
+- The Material 3 UI (`app/static/vendor/material-web.bundle.js`,
+  `app/static/css/m3-theme.css`) is pre-built and checked in — see
+  `webapp/tools/README.md` if you need to regenerate either (adding a
+  component, changing the seed brand colors). No Node/npm is needed at
+  runtime, only for that one-off regeneration step.
+- Job progress is stage-level, not a true percentage: `worker.py` pattern-matches
+  `hernia_analysis`'s log banners against a static, duration-weighted table
+  (see `STAGE_PROGRESS` in `worker.py`) since no finer per-iteration hook
+  exists in the underlying pipeline.

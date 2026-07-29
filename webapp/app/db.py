@@ -31,8 +31,28 @@ DEFAULT_SETTINGS = {
 }
 
 
+# Columns added after the job table already existed in deployed databases.
+# SQLModel.metadata.create_all() only creates missing tables, not columns on
+# existing ones, so new nullable/defaulted columns need a manual ALTER TABLE.
+_JOB_COLUMN_MIGRATIONS = [
+    ('progress', "ALTER TABLE job ADD COLUMN progress INTEGER NOT NULL DEFAULT 0"),
+    ('status_message', "ALTER TABLE job ADD COLUMN status_message TEXT"),
+]
+
+
+def _migrate_job_table(connection):
+    existing_columns = {row[1] for row in connection.exec_driver_sql('PRAGMA table_info(job)').fetchall()}
+    if not existing_columns:
+        return  # table doesn't exist yet; create_all() will create it with all columns
+    for column_name, ddl in _JOB_COLUMN_MIGRATIONS:
+        if column_name not in existing_columns:
+            connection.exec_driver_sql(ddl)
+
+
 def init_db():
     SQLModel.metadata.create_all(engine)
+    with engine.begin() as connection:
+        _migrate_job_table(connection)
     with Session(engine) as session:
         for key, value in DEFAULT_SETTINGS.items():
             existing = session.get(Setting, key)

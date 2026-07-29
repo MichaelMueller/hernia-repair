@@ -2,29 +2,71 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}HEDI Web{% endblock %}</title>
+  <link rel="stylesheet" href="/static/css/fonts.css">
+  <link rel="stylesheet" href="/static/css/m3-theme.css">
   <link rel="stylesheet" href="/static/css/app.css">
+  <script type="module" src="/static/vendor/material-web.bundle.js"></script>
 </head>
 <body>
-  <header class="topbar">
-    <a class="brand" href="/cases">HEDI Web</a>
-    <nav>
-      {% if current_user is defined and current_user %}
-        <a href="/cases">My Cases</a>
+  {% include "_icons.html" %}
+  <div class="app-shell">
+    {% if current_user is defined and current_user %}
+    <aside class="nav-drawer" id="nav-drawer">
+      <a class="nav-brand" href="/cases">
+        <svg class="logo-mark" viewBox="0 0 32 32" width="30" height="30" aria-hidden="true">
+          <circle cx="13" cy="16" r="9" fill="none" stroke="#FAC73C" stroke-width="2.25"/>
+          <circle cx="19" cy="16" r="9" fill="none" stroke="#15779B" stroke-width="2.25"/>
+          <circle cx="16" cy="16" r="1.3" fill="currentColor"/>
+        </svg>
+        <span class="logo-wordmark">HEDI<span class="logo-wordmark-sub">Web</span></span>
+      </a>
+      <md-list>
+        <md-list-item href="/cases">
+          <svg class="icon" slot="start"><use href="#icon-cases"/></svg>
+          My Cases
+        </md-list-item>
         {% if current_user.is_admin %}
-          <a href="/admin/users">Admin</a>
+        <md-divider></md-divider>
+        <md-list-item href="/admin/users">
+          <svg class="icon" slot="start"><use href="#icon-users"/></svg>
+          Users
+        </md-list-item>
+        <md-list-item href="/admin/settings">
+          <svg class="icon" slot="start"><use href="#icon-settings"/></svg>
+          Settings
+        </md-list-item>
+        <md-list-item href="/admin/jobs">
+          <svg class="icon" slot="start"><use href="#icon-jobs"/></svg>
+          All Jobs
+        </md-list-item>
         {% endif %}
-        <form method="post" action="/logout" class="inline-form">
-          <button type="submit">Log out</button>
-        </form>
-      {% else %}
-        <a href="/login">Log in</a>
-        <a href="/register">Register</a>
-      {% endif %}
-    </nav>
-  </header>
-  <main class="container">
-    {% block content %}{% endblock %}
-  </main>
+      </md-list>
+      <form method="post" action="/logout" class="nav-logout-form">
+        <md-outlined-button type="submit">
+          <svg class="icon" slot="icon"><use href="#icon-log-out"/></svg>
+          Log out
+        </md-outlined-button>
+      </form>
+    </aside>
+    {% endif %}
+    <div class="app-main">
+      <header class="topbar">
+        {% if current_user is defined and current_user %}
+        <md-icon-button id="nav-toggle" aria-label="Toggle navigation">
+          <svg class="icon"><use href="#icon-menu"/></svg>
+        </md-icon-button>
+        {% endif %}
+        <span class="page-title">{% block page_title %}HEDI Web{% endblock %}</span>
+      </header>
+      <main class="container">
+        {% block content %}{% endblock %}
+      </main>
+    </div>
+  </div>
+  {% if current_user is defined and current_user %}
+  <script src="/static/js/nav.js"></script>
+  {% endif %}
 </body>
 </html>

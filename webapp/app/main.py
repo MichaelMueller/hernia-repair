@@ -47,4 +47,4 @@ app.include_router(admin.router)
 if __name__ == '__main__':
     import uvicorn
 
-    uvicorn.run(app, host='0.0.0.0', port=int(os.environ.get('HEDI_WEB_PORT', 4080)))
+    uvicorn.run(app, host='127.0.0.1', port=int(os.environ.get('HEDI_WEB_PORT', 4080)))

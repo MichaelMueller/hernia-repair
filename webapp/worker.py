@@ -23,12 +23,63 @@ sys.path.insert(0, WEBAPP_DIR)
 
 from sqlmodel import Session, select  # noqa: E402
 
-from app.db import engine, get_settings_dict, init_db  # noqa: E402
-from app.models import Job, Series  # noqa: E402
+from app.db import engine, init_db  # noqa: E402
+from app.models import Job, JobParameters, Series  # noqa: E402
 
 import HEDI_main  # noqa: E402
 
 POLL_INTERVAL_SECONDS = 3
+
+# Verbatim substrings of the stage-banner lines hernia_analysis() logs (see
+# HEDI_main.py), mapped to a static, duration-weighted 0-100 progress range.
+# This is stage-level, not a true percentage: no finer per-iteration hook
+# reaches the logger passed into hernia_analysis (dipy's own registration
+# progress goes to a separate stdout logger, and biomedisa's deep_learning
+# has no progress callback), so weights are a rough estimate of relative
+# stage duration (segmentation and registration dominate runtime).
+STAGE_PROGRESS = [
+    (' Loading Data ', 0, 5, 'Loading data'),
+    (' Segmenting Labels ', 5, 45, 'Segmenting labels'),
+    (' Creating Masks ', 45, 55, 'Creating masks'),
+    (' Calculating Registration ', 55, 80, 'Calculating registration'),
+    (' Creating Meshes ', 80, 88, 'Creating meshes'),
+    (' Creating Screenshots ', 88, 93, 'Creating screenshots'),
+    (' Annotating images ', 93, 97, 'Annotating images'),
+    (' Arranging Results ', 97, 100, 'Arranging results'),
+]
+
+
+class JobProgressHandler(logging.Handler):
+    '''Updates Job.progress/status_message by matching STAGE_PROGRESS banners.'''
+
+    def __init__(self, job_id: int):
+        super().__init__()
+        self.job_id = job_id
+        self._stage = None
+
+    def emit(self, record):
+        message = record.getMessage()
+        for banner, start, _end, label in STAGE_PROGRESS:
+            if banner in message:
+                self._stage = (start, _end, label)
+                self._update(start, label)
+                return
+        if self._stage is not None:
+            start, end, label = self._stage
+            if ' Processing Rest ' in message:
+                self._update(start, f'{label} — Rest')
+            elif ' Processing Valsalva ' in message:
+                self._update(start + (end - start) // 2, f'{label} — Valsalva')
+
+    def _update(self, progress: int, status_message: str):
+        with Session(engine) as session:
+            job = session.get(Job, self.job_id)
+            if job is None:
+                return
+            job.progress = progress
+            job.status_message = status_message
+            session.add(job)
+            session.commit()
 
 
 def reset_stale_jobs():
@@ -89,13 +140,13 @@ def run_job(job_id: int):
         job = session.get(Job, job_id)
         rest_series = session.get(Series, job.rest_series_id)
         valsalva_series = session.get(Series, job.valsalva_series_id)
-        settings = get_settings_dict(session)
+        params = session.get(JobParameters, job_id)
 
     logger, log_path = build_job_logger(job.case_id, job.id)
+    logger.addHandler(JobProgressHandler(job.id))
     logger.info(f'Starting job {job.id} for case {job.case_id}')
 
-    registration_iters = [int(x) for x in settings['registration_iters'].split(',')]
-    batch_size = int(settings['batch_size']) if settings.get('batch_size') else None
+    registration_iters = [int(x) for x in params.registration_iters.split(',')]
 
     try:
         result_dir = HEDI_main.hernia_analysis(
@@ -104,15 +155,15 @@ def run_job(job_id: int):
             threshold=job.threshold,
             force=True,
             logger=logger,
-            save_level=int(settings['save_level']),
-            scaling=int(settings['scaling']),
-            batch_size=batch_size,
-            x_scale=int(settings['x_scale']),
-            y_scale=int(settings['y_scale']),
-            z_scale=int(settings['z_scale']),
-            stride_size=int(settings['stride_size']),
+            save_level=params.save_level,
+            scaling=params.scaling,
+            batch_size=params.batch_size,
+            x_scale=params.x_scale,
+            y_scale=params.y_scale,
+            z_scale=params.z_scale,
+            stride_size=params.stride_size,
             registration_iters=registration_iters,
-            registration_inv_iter=int(settings['registration_inv_iter']),
+            registration_inv_iter=params.registration_inv_iter,
             patient_name=f'WebCase_{job.case_id}',
             open_result=False,
         )
@@ -132,6 +183,8 @@ def run_job(job_id: int):
     with Session(engine) as session:
         job = session.get(Job, job_id)
         job.status = 'done'
+        job.progress = 100
+        job.status_message = 'Done'
         job.result_dir = result_dir
         job.log_path = log_path
         job.finished_at = datetime.utcnow()

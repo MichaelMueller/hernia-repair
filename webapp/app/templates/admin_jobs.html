@@ -1,22 +1,22 @@
 {% extends "base.html" %}
 {% block title %}Admin - Jobs{% endblock %}
+{% block page_title %}Admin &middot; Jobs{% endblock %}
 {% block content %}
-<h1>All jobs</h1>
 <table class="table">
-  <thead><tr><th>Case</th><th>Owner</th><th>Status</th><th>Created</th><th>Error</th></tr></thead>
+  <thead><tr><th>Case</th><th>Owner</th><th>Status</th><th>Progress</th><th>Created</th><th>Error</th></tr></thead>
   <tbody>
     {% for row in rows %}
     <tr>
       <td>{% if row.case %}<a href="/cases/{{ row.case.id }}">{{ row.case.label }}</a>{% else %}(deleted){% endif %}</td>
       <td>{{ row.owner.email if row.owner else '?' }}</td>
       <td>{{ row.job.status }}</td>
-      <td>{{ row.job.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+      <td class="hint">{{ row.job.status_message or '' }}</td>
+      <td class="mono">{{ row.job.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
       <td class="error">{{ row.job.error_message or '' }}</td>
     </tr>
     {% else %}
-    <tr><td colspan="5">No jobs yet.</td></tr>
+    <tr><td colspan="6">No jobs yet.</td></tr>
     {% endfor %}
   </tbody>
 </table>
-<p><a href="/admin/users">Users</a> &middot; <a href="/admin/settings">Settings</a></p>
 {% endblock %}

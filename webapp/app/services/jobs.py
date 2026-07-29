@@ -1,13 +1,19 @@
 from sqlmodel import Session, select
 
-from ..models import Case, Job, Series
+from ..models import Case, Job, JobParameters, Series
 
 
 class JobCreationError(ValueError):
     pass
 
 
-def create_job(session: Session, case: Case, threshold: int) -> Job:
+def create_job(session: Session, case: Case, threshold: int, parameters: dict) -> Job:
+    '''
+    parameters: dict with keys matching JobParameters' fields (scaling,
+    batch_size, x_scale, y_scale, z_scale, stride_size, registration_iters,
+    registration_inv_iter, save_level) -- the wizard's Parameters step,
+    pre-filled from Setting but overridable per case.
+    '''
     existing = session.exec(
         select(Job).where(Job.case_id == case.id, Job.status.in_(['pending', 'running']))
     ).first()
@@ -33,4 +39,7 @@ def create_job(session: Session, case: Case, threshold: int) -> Job:
     session.add(job)
     session.commit()
     session.refresh(job)
+
+    session.add(JobParameters(job_id=job.id, **parameters))
+    session.commit()
     return job

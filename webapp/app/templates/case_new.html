@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}New Case - HEDI Web{% endblock %}
+{% block page_title %}New Case{% endblock %}
+{% block content %}
+<div class="auth-card">
+  <h1>Start a new case</h1>
+  <p class="hint">Give it a label you'll recognize later &mdash; no patient-identifying
+    information, since uploads are anonymized in the next step.</p>
+  <form method="post" action="/cases" class="form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <md-outlined-text-field label="Case label (e.g. Case 2026-07-07)" name="label" required autofocus></md-outlined-text-field>
+    <md-filled-button type="submit">
+      <svg class="icon" slot="icon"><use href="#icon-chevron-right"/></svg>
+      Next: Upload
+    </md-filled-button>
+  </form>
+</div>
+{% endblock %}

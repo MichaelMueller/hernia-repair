@@ -19,9 +19,11 @@
  *     defined-length implicit-VR sequence would not be caught. This is a
  *     best-effort scrub, not a certified de-identification tool.
  *
- * Returns a new ArrayBuffer with PHI/private tag *values* zeroed/blanked in
- * place (tag/VR/length structure, and therefore all byte offsets, are left
- * untouched), plus the handful of tags the analysis pipeline needs.
+ * Two-phase API: analyzeFile() parses + validates a file and collects the
+ * PHI/private tag ranges to blank (tag/VR/length structure, and therefore
+ * all byte offsets, are left untouched) without mutating anything yet, so a
+ * pre-upload summary can be shown; finalizeFile() then applies those ranges
+ * and returns the anonymized Blob.
  */
 const DicomAnonymize = (function () {
   const LE = true;
@@ -36,28 +38,40 @@ const DicomAnonymize = (function () {
 
   // PS3.15 Basic Confidentiality Profile subset: tags that can identify a
   // patient, referring/performing staff, or the originating institution.
-  const PHI_TAGS = new Set([
-    tagKey(0x0008, 0x0012), tagKey(0x0008, 0x0013), // InstanceCreationDate/Time
-    tagKey(0x0008, 0x0020), tagKey(0x0008, 0x0021), // StudyDate, SeriesDate
-    tagKey(0x0008, 0x0022), tagKey(0x0008, 0x0023), // AcquisitionDate, ContentDate
-    tagKey(0x0008, 0x0030), tagKey(0x0008, 0x0031), // StudyTime, SeriesTime
-    tagKey(0x0008, 0x0032), tagKey(0x0008, 0x0033), // AcquisitionTime, ContentTime
-    tagKey(0x0008, 0x0050), // AccessionNumber
-    tagKey(0x0008, 0x0080), tagKey(0x0008, 0x0081), // InstitutionName/Address
-    tagKey(0x0008, 0x0090), // ReferringPhysicianName
-    tagKey(0x0008, 0x1010), // StationName
-    tagKey(0x0008, 0x1048), // PhysiciansOfRecord
-    tagKey(0x0008, 0x1050), // PerformingPhysicianName
-    tagKey(0x0008, 0x1070), // OperatorsName
-    tagKey(0x0010, 0x0010), tagKey(0x0010, 0x0020), // PatientName, PatientID
-    tagKey(0x0010, 0x0030), tagKey(0x0010, 0x0032), // PatientBirthDate/Time
-    tagKey(0x0010, 0x0040), // PatientSex
-    tagKey(0x0010, 0x1000), tagKey(0x0010, 0x1001), // OtherPatientIDs/Names
-    tagKey(0x0010, 0x1010), // PatientAge
-    tagKey(0x0010, 0x1040), // PatientAddress
-    tagKey(0x0010, 0x2154), // PatientTelephoneNumbers
-    tagKey(0x0010, 0x4000), // PatientComments
-  ]);
+  // Single source of truth for both the blanking logic below and the
+  // "which tags get removed" help panel (see upload.js).
+  const PHI_TAG_INFO = [
+    { group: 0x0008, element: 0x0012, name: 'Instance Creation Date' },
+    { group: 0x0008, element: 0x0013, name: 'Instance Creation Time' },
+    { group: 0x0008, element: 0x0020, name: 'Study Date' },
+    { group: 0x0008, element: 0x0021, name: 'Series Date' },
+    { group: 0x0008, element: 0x0022, name: 'Acquisition Date' },
+    { group: 0x0008, element: 0x0023, name: 'Content Date' },
+    { group: 0x0008, element: 0x0030, name: 'Study Time' },
+    { group: 0x0008, element: 0x0031, name: 'Series Time' },
+    { group: 0x0008, element: 0x0032, name: 'Acquisition Time' },
+    { group: 0x0008, element: 0x0033, name: 'Content Time' },
+    { group: 0x0008, element: 0x0050, name: 'Accession Number' },
+    { group: 0x0008, element: 0x0080, name: 'Institution Name' },
+    { group: 0x0008, element: 0x0081, name: 'Institution Address' },
+    { group: 0x0008, element: 0x0090, name: 'Referring Physician Name' },
+    { group: 0x0008, element: 0x1010, name: 'Station Name' },
+    { group: 0x0008, element: 0x1048, name: 'Physician(s) of Record' },
+    { group: 0x0008, element: 0x1050, name: 'Performing Physician Name' },
+    { group: 0x0008, element: 0x1070, name: 'Operators Name' },
+    { group: 0x0010, element: 0x0010, name: 'Patient Name' },
+    { group: 0x0010, element: 0x0020, name: 'Patient ID' },
+    { group: 0x0010, element: 0x0030, name: 'Patient Birth Date' },
+    { group: 0x0010, element: 0x0032, name: 'Patient Birth Time' },
+    { group: 0x0010, element: 0x0040, name: 'Patient Sex' },
+    { group: 0x0010, element: 0x1000, name: 'Other Patient IDs' },
+    { group: 0x0010, element: 0x1001, name: 'Other Patient Names' },
+    { group: 0x0010, element: 0x1010, name: 'Patient Age' },
+    { group: 0x0010, element: 0x1040, name: 'Patient Address' },
+    { group: 0x0010, element: 0x2154, name: 'Patient Telephone Numbers' },
+    { group: 0x0010, element: 0x4000, name: 'Patient Comments' },
+  ];
+  const PHI_TAGS = new Set(PHI_TAG_INFO.map((t) => tagKey(t.group, t.element)));
 
   // Tags the analysis pipeline / preview needs to read (never blanked).
   const TAG_ROWS = tagKey(0x0028, 0x0010);
@@ -83,7 +97,12 @@ const DicomAnonymize = (function () {
     for (let i = 0; i < length; i++) bytes[offset + i] = 0x20; // space-fill
   }
 
-  async function anonymizeFile(file) {
+  // Parses + validates a file and collects everything needed to render a
+  // pre-upload summary (series grouping, slice counts, thumbnail), WITHOUT
+  // mutating any bytes yet. Call finalizeFile() on the result to actually
+  // blank PHI and produce the upload Blob -- this avoids a second full parse
+  // pass for files the user hasn't confirmed uploading yet.
+  async function analyzeFile(file) {
     const buffer = await file.arrayBuffer();
     const view = new DataView(buffer);
     const bytes = new Uint8Array(buffer);
@@ -142,8 +161,11 @@ const DicomAnonymize = (function () {
       pixelDataLength: null,
     };
 
-    // Walks [start, end), blanking PHI/private tag values in place and
-    // recording tags of interest. Recurses into SQ elements (Explicit VR only).
+    const blankRanges = [];
+
+    // Walks [start, end), collecting PHI/private tag value ranges to blank
+    // later and recording tags of interest. Recurses into SQ elements
+    // (Explicit VR only).
     function walk(start, end) {
       let pos = start;
       while (pos + 8 <= end) {
@@ -210,8 +232,8 @@ const DicomAnonymize = (function () {
         }
 
         if (PHI_TAGS.has(key) || group % 2 === 1) {
-          // Blank standard PHI tags and every private (odd group number) tag.
-          blankRange(bytes, valueStart, length);
+          // Standard PHI tags and every private (odd group number) tag.
+          blankRanges.push([valueStart, length]);
         }
 
         pos = valueStart + length;
@@ -233,7 +255,10 @@ const DicomAnonymize = (function () {
     }
 
     return {
-      blob: new Blob([buffer], { type: 'application/dicom' }),
+      fileName: file.name,
+      buffer,
+      bytes,
+      blankRanges,
       seriesInstanceUID: info.seriesInstanceUID,
       seriesDescription: info.seriesDescription,
       seriesNumber: info.seriesNumber,
@@ -242,6 +267,16 @@ const DicomAnonymize = (function () {
       cols: info.cols,
       thumbnailDataUrl,
     };
+  }
+
+  // Applies the blank ranges collected by analyzeFile() and returns the
+  // anonymized file ready to upload. Cheap: no re-parsing, just overwriting
+  // the already-located byte ranges.
+  function finalizeFile(analysis) {
+    for (const [offset, length] of analysis.blankRanges) {
+      blankRange(analysis.bytes, offset, length);
+    }
+    return new Blob([analysis.buffer], { type: 'application/dicom' });
   }
 
   function renderThumbnail(bytes, info) {
@@ -281,5 +316,5 @@ const DicomAnonymize = (function () {
     }
   }
 
-  return { anonymizeFile };
+  return { analyzeFile, finalizeFile, PHI_TAG_INFO };
 })();

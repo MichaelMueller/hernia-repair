@@ -1,14 +1,14 @@
 {% extends "base.html" %}
 {% block title %}Admin - Settings{% endblock %}
+{% block page_title %}Admin &middot; Settings{% endblock %}
 {% block content %}
-<h1>Pipeline settings</h1>
-<p class="hint">These are the defaults used for every analysis job. Regular users only choose a per-case threshold.</p>
+<p class="hint">These pre-fill the parameters step of the case-creation wizard; users can
+  override any of them per case.</p>
 <form method="post" action="/admin/settings/save" class="form">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   {% for key, value in settings.items() %}
-  <label>{{ key }} <input type="text" name="{{ key }}" value="{{ value }}"></label>
+  <md-outlined-text-field label="{{ key }}" name="{{ key }}" value="{{ value }}"></md-outlined-text-field>
   {% endfor %}
-  <button type="submit">Save</button>
+  <md-filled-button type="submit">Save</md-filled-button>
 </form>
-<p><a href="/admin/users">Users</a> &middot; <a href="/admin/jobs">All jobs</a></p>
 {% endblock %}

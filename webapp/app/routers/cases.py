@@ -1,9 +1,15 @@
+import io
+import mimetypes
 import os
+import shutil
+import zipfile
+from typing import Optional
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, RedirectResponse
 from sqlmodel import Session, select
 
+from .. import config
 from ..db import get_session, get_settings_dict
 from ..models import Case, Job, Series, User
 from ..security import check_csrf, get_csrf_token, require_user
@@ -22,13 +28,29 @@ def _get_owned_case(session: Session, case_id: int, user: User) -> Case:
     return case
 
 
+def _latest_job(session: Session, case_id: int):
+    return session.exec(select(Job).where(Job.case_id == case_id).order_by(Job.created_at.desc())).first()
+
+
 @router.get('/cases')
 def list_cases(request: Request, user: User = Depends(require_user), session: Session = Depends(get_session)):
     cases = session.exec(select(Case).where(Case.owner_id == user.id).order_by(Case.created_at.desc())).all()
+    rows = []
+    for case in cases:
+        job = _latest_job(session, case.id)
+        series_count = len(session.exec(select(Series).where(Series.case_id == case.id)).all())
+        rows.append({'case': case, 'job': job, 'series_count': series_count})
     return templates.TemplateResponse(
         request,
         'cases_list.html',
-        {'cases': cases, 'current_user': user, 'csrf_token': get_csrf_token(request)},
+        {'rows': rows, 'current_user': user, 'csrf_token': get_csrf_token(request)},
+    )
+
+
+@router.get('/cases/new')
+def new_case_form(request: Request, user: User = Depends(require_user)):
+    return templates.TemplateResponse(
+        request, 'case_new.html', {'csrf_token': get_csrf_token(request), 'current_user': user}
     )
 
 
@@ -45,18 +67,42 @@ def create_case(
     session.add(case)
     session.commit()
     session.refresh(case)
-    return RedirectResponse(f'/cases/{case.id}', status_code=303)
+    return RedirectResponse(f'/cases/{case.id}/wizard', status_code=303)
+
+
+@router.post('/cases/{case_id}/delete')
+def delete_case(
+    request: Request,
+    case_id: int,
+    csrf_token: str = Form(...),
+    user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+):
+    check_csrf(request, csrf_token)
+    case = _get_owned_case(session, case_id, user)
+    if _latest_job(session, case.id) is not None:
+        raise HTTPException(status_code=400, detail='Cannot delete a case that already has a job.')
+
+    for series in session.exec(select(Series).where(Series.case_id == case.id)).all():
+        session.delete(series)
+    session.delete(case)
+    session.commit()
+
+    case_dir = os.path.join(config.CASES_DIR, str(case_id))
+    if os.path.isdir(case_dir):
+        shutil.rmtree(case_dir, ignore_errors=True)
+
+    return RedirectResponse('/cases', status_code=303)
 
 
 def _case_detail_context(request: Request, session: Session, case: Case, user: User, error: str = None) -> dict:
     series_list = session.exec(select(Series).where(Series.case_id == case.id)).all()
     jobs = session.exec(select(Job).where(Job.case_id == case.id).order_by(Job.created_at.desc())).all()
-    settings = get_settings_dict(session)
     return {
         'case': case,
         'series_list': series_list,
         'jobs': jobs,
-        'default_threshold': settings.get('threshold', '15'),
+        'settings': get_settings_dict(session),
         'csrf_token': get_csrf_token(request),
         'current_user': user,
         'error': error,
@@ -71,9 +117,100 @@ def case_detail(
     session: Session = Depends(get_session),
 ):
     case = _get_owned_case(session, case_id, user)
+    if _latest_job(session, case.id) is None:
+        return RedirectResponse(f'/cases/{case_id}/wizard', status_code=303)
     return templates.TemplateResponse(
         request, 'case_detail.html', _case_detail_context(request, session, case, user)
     )
+
+
+def _wizard_context(
+    request: Request, session: Session, case: Case, user: User,
+    step_override: Optional[int] = None, error: Optional[str] = None,
+) -> dict:
+    series_list = session.exec(select(Series).where(Series.case_id == case.id)).all()
+    rest_series = next((s for s in series_list if s.role == 'rest'), None)
+    valsalva_series = next((s for s in series_list if s.role == 'valsalva'), None)
+
+    if rest_series and valsalva_series:
+        natural_step = 3
+    elif len(series_list) >= 2:
+        natural_step = 2
+    else:
+        natural_step = 1
+
+    current_step = natural_step
+    if step_override:
+        current_step = max(1, min(natural_step, step_override))
+
+    return {
+        'case': case,
+        'series_list': series_list,
+        'rest_series': rest_series,
+        'valsalva_series': valsalva_series,
+        'natural_step': natural_step,
+        'current_step': current_step,
+        'settings': get_settings_dict(session),
+        'csrf_token': get_csrf_token(request),
+        'current_user': user,
+        'error': error,
+    }
+
+
+@router.get('/cases/{case_id}/wizard')
+def case_wizard(
+    request: Request,
+    case_id: int,
+    step: Optional[int] = Query(None),
+    user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+):
+    case = _get_owned_case(session, case_id, user)
+    if _latest_job(session, case.id) is not None:
+        return RedirectResponse(f'/cases/{case_id}', status_code=303)
+    return templates.TemplateResponse(
+        request, 'case_wizard.html', _wizard_context(request, session, case, user, step_override=step)
+    )
+
+
+@router.post('/cases/{case_id}/wizard/select-series')
+def wizard_select_series(
+    request: Request,
+    case_id: int,
+    rest_series_id: int = Form(...),
+    valsalva_series_id: int = Form(...),
+    csrf_token: str = Form(...),
+    user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+):
+    check_csrf(request, csrf_token)
+    case = _get_owned_case(session, case_id, user)
+
+    if rest_series_id == valsalva_series_id:
+        return templates.TemplateResponse(
+            request,
+            'case_wizard.html',
+            _wizard_context(
+                request, session, case, user, step_override=2,
+                error='Normal (Rest) and Valsalva must be two different series.',
+            ),
+            status_code=400,
+        )
+
+    rest_series = _get_owned_series(session, case, rest_series_id)
+    valsalva_series = _get_owned_series(session, case, valsalva_series_id)
+
+    for series in session.exec(
+        select(Series).where(Series.case_id == case.id, Series.role.in_(['rest', 'valsalva']))
+    ).all():
+        series.role = 'none'
+        session.add(series)
+    rest_series.role = 'rest'
+    valsalva_series.role = 'valsalva'
+    session.add(rest_series)
+    session.add(valsalva_series)
+    session.commit()
+    return RedirectResponse(f'/cases/{case_id}/wizard', status_code=303)
 
 
 @router.post('/cases/{case_id}/series')
@@ -163,22 +300,45 @@ def run_case(
     request: Request,
     case_id: int,
     threshold: int = Form(...),
+    scaling: int = Form(...),
+    batch_size: str = Form(''),
+    x_scale: int = Form(...),
+    y_scale: int = Form(...),
+    z_scale: int = Form(...),
+    stride_size: int = Form(...),
+    registration_iter_1: int = Form(...),
+    registration_iter_2: int = Form(...),
+    registration_iter_3: int = Form(...),
+    registration_iter_4: int = Form(...),
+    registration_inv_iter: int = Form(...),
+    save_level: int = Form(...),
     csrf_token: str = Form(...),
     user: User = Depends(require_user),
     session: Session = Depends(get_session),
 ):
     check_csrf(request, csrf_token)
     case = _get_owned_case(session, case_id, user)
+    parameters = {
+        'scaling': scaling,
+        'batch_size': int(batch_size) if batch_size.strip() else None,
+        'x_scale': x_scale,
+        'y_scale': y_scale,
+        'z_scale': z_scale,
+        'stride_size': stride_size,
+        'registration_iters': f'{registration_iter_1},{registration_iter_2},{registration_iter_3},{registration_iter_4}',
+        'registration_inv_iter': registration_inv_iter,
+        'save_level': save_level,
+    }
     try:
-        create_job(session, case, threshold)
+        create_job(session, case, threshold, parameters)
     except JobCreationError as exc:
         return templates.TemplateResponse(
             request,
-            'case_detail.html',
-            _case_detail_context(request, session, case, user, error=str(exc)),
+            'case_wizard.html',
+            _wizard_context(request, session, case, user, step_override=3, error=str(exc)),
             status_code=400,
         )
-    return RedirectResponse(f'/cases/{case_id}', status_code=303)
+    return RedirectResponse('/cases', status_code=303)
 
 
 @router.get('/cases/{case_id}/jobs/{job_id}/status')
@@ -195,27 +355,95 @@ def job_status(
     return JSONResponse(
         {
             'status': job.status,
+            'progress': job.progress,
+            'status_message': job.status_message,
             'error_message': job.error_message,
             'result_ready': job.status == 'done' and bool(job.result_dir),
         }
     )
 
 
-@router.get('/cases/{case_id}/jobs/{job_id}/result')
-def job_result(
+def _get_owned_job(session: Session, case: Case, job_id: int) -> Job:
+    job = session.get(Job, job_id)
+    if job is None or job.case_id != case.id:
+        raise HTTPException(status_code=404, detail='Job not found')
+    return job
+
+
+def _require_result_dir(job: Job) -> str:
+    if job.status != 'done' or not job.result_dir or not os.path.isdir(job.result_dir):
+        raise HTTPException(status_code=404, detail='Result not available')
+    return job.result_dir
+
+
+@router.get('/cases/{case_id}/jobs/{job_id}/files')
+def job_files(
     case_id: int,
     job_id: int,
     user: User = Depends(require_user),
     session: Session = Depends(get_session),
 ):
     case = _get_owned_case(session, case_id, user)
-    job = session.get(Job, job_id)
-    if job is None or job.case_id != case.id:
-        raise HTTPException(status_code=404, detail='Job not found')
-    if job.status != 'done' or not job.result_dir:
-        raise HTTPException(status_code=404, detail='Result not available')
+    job = _get_owned_job(session, case, job_id)
+    result_dir = _require_result_dir(job)
 
-    result_png = os.path.join(job.result_dir, 'Combined_Results.png')
-    if not os.path.exists(result_png):
-        raise HTTPException(status_code=404, detail='Result image not found')
-    return FileResponse(result_png, media_type='image/png')
+    files = []
+    for name in sorted(os.listdir(result_dir)):
+        path = os.path.join(result_dir, name)
+        if os.path.isfile(path):
+            content_type, _ = mimetypes.guess_type(name)
+            files.append({
+                'name': name,
+                'size': os.path.getsize(path),
+                'is_image': bool(content_type and content_type.startswith('image/')),
+            })
+    return JSONResponse({'files': files})
+
+
+@router.get('/cases/{case_id}/jobs/{job_id}/file/{filename}')
+def job_file(
+    case_id: int,
+    job_id: int,
+    filename: str,
+    user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+):
+    case = _get_owned_case(session, case_id, user)
+    job = _get_owned_job(session, case, job_id)
+    result_dir = _require_result_dir(job)
+
+    # basename-only match against an actual file in result_dir -- rejects
+    # path separators/".." so this can't escape the result directory.
+    if filename != os.path.basename(filename):
+        raise HTTPException(status_code=400, detail='Invalid filename')
+    path = os.path.join(result_dir, filename)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail='File not found')
+    return FileResponse(path)
+
+
+@router.get('/cases/{case_id}/jobs/{job_id}/download')
+def job_download(
+    case_id: int,
+    job_id: int,
+    user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+):
+    case = _get_owned_case(session, case_id, user)
+    job = _get_owned_job(session, case, job_id)
+    result_dir = _require_result_dir(job)
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
+        for name in sorted(os.listdir(result_dir)):
+            path = os.path.join(result_dir, name)
+            if os.path.isfile(path):
+                zf.write(path, arcname=name)
+    buffer.seek(0)
+
+    filename = f'case_{case_id}_job_{job_id}_results.zip'
+    return Response(
+        content=buffer.getvalue(),
+        media_type='application/zip',
+        headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+    )

@@ -1,34 +1,37 @@
 {% extends "base.html" %}
 {% block title %}Admin - Users{% endblock %}
+{% block page_title %}Admin &middot; Users{% endblock %}
 {% block content %}
-<h1>Users</h1>
 <table class="table">
   <thead><tr><th>Email</th><th>Admin</th><th>Active</th><th>Created</th><th>Actions</th></tr></thead>
   <tbody>
     {% for u in users %}
     <tr>
       <td>{{ u.email }}</td>
-      <td>{{ 'yes' if u.is_admin else 'no' }}</td>
-      <td>{{ 'yes' if u.is_active else 'no' }}</td>
-      <td>{{ u.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+      <td>
+        {% if u.is_admin %}<svg class="icon icon-success"><use href="#icon-check-circle"/></svg>{% else %}&mdash;{% endif %}
+      </td>
+      <td>
+        {% if u.is_active %}<svg class="icon icon-success"><use href="#icon-check-circle"/></svg>{% else %}<svg class="icon icon-error"><use href="#icon-x"/></svg>{% endif %}
+      </td>
+      <td class="mono">{{ u.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
       <td>
         <form method="post" action="/admin/users/{{ u.id }}/toggle-admin" class="inline-form">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <button type="submit">{{ 'Demote' if u.is_admin else 'Promote' }}</button>
+          <md-outlined-button type="submit">{{ 'Demote' if u.is_admin else 'Promote' }}</md-outlined-button>
         </form>
         <form method="post" action="/admin/users/{{ u.id }}/toggle-active" class="inline-form">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <button type="submit">{{ 'Deactivate' if u.is_active else 'Activate' }}</button>
+          <md-outlined-button type="submit">{{ 'Deactivate' if u.is_active else 'Activate' }}</md-outlined-button>
         </form>
         <form method="post" action="/admin/users/{{ u.id }}/reset-password" class="inline-form">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <input type="password" name="new_password" placeholder="new password" required minlength="8">
-          <button type="submit">Reset</button>
+          <md-outlined-text-field label="New password" name="new_password" type="password" required minlength="8"></md-outlined-text-field>
+          <md-outlined-button type="submit">Reset</md-outlined-button>
         </form>
       </td>
     </tr>
     {% endfor %}
   </tbody>
 </table>
-<p><a href="/admin/settings">Pipeline settings</a> &middot; <a href="/admin/jobs">All jobs</a></p>
 {% endblock %}
