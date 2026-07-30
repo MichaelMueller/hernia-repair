@@ -157,7 +157,7 @@
 <section>
   <h2>Jobs</h2>
   <table class="table" id="jobs-table">
-    <thead><tr><th>Created</th><th>Status</th><th>Progress</th><th>Result</th></tr></thead>
+    <thead><tr><th>Created</th><th>Status</th><th>Progress</th><th>Runtime</th><th>Result</th></tr></thead>
     <tbody>
       {% for job in jobs %}
       <tr data-job-id="{{ job.id }}" data-case-id="{{ case.id }}">
@@ -173,6 +173,7 @@
           <svg class="icon icon-success"><use href="#icon-check-circle"/></svg> done
           {% endif %}
         </td>
+        <td class="mono job-runtime">{{ '%d:%02d' % (job.runtime_seconds // 60, job.runtime_seconds % 60) }}</td>
         <td>
           {% if job.status == 'done' %}
           <div class="job-results" data-case-id="{{ case.id }}" data-job-id="{{ job.id }}"></div>
@@ -181,10 +182,15 @@
             Download all (.zip)
           </a>
           {% endif %}
+          <a class="button-link job-config-link" href="/cases/{{ case.id }}/jobs/{{ job.id }}/config"
+             {% if not job.config_path %}hidden{% endif %}>
+            <svg class="icon"><use href="#icon-download"/></svg>
+            Config (.yaml)
+          </a>
         </td>
       </tr>
       {% else %}
-      <tr><td colspan="4">No jobs yet.</td></tr>
+      <tr><td colspan="5">No jobs yet.</td></tr>
       {% endfor %}
     </tbody>
   </table>

@@ -1,0 +1,29 @@
+name: biomedisa
+# Linux/conda-forge equivalent of environment.yml (which is a frozen export
+# of a Windows environment -- its exact win64 build strings, MSVC runtime
+# packages, etc. do not exist for linux-64 and won't solve here).
+#
+# Only the tightly-coupled CUDA/deep-learning core goes here -- the rest of
+# the stack is installed in later `mamba install` layers in Dockerfile.worker
+# instead of one big `mamba env create`. Handing conda's SAT solver ~40
+# cross-constrained packages (old TF/CUDA + dipy + vtk + itk, several with
+# their own numpy/python pins) at once in a single solve was observed to
+# hang for 45+ minutes with no result; solving small, mostly-independent
+# groups against an already-fixed base environment is what actually
+# finishes in practice.
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.9
+  - cudatoolkit=11.3
+  - cudnn=8.2
+  # numpy is deliberately unpinned: conda-forge's linux-64 tensorflow-gpu=2.6
+  # builds require numpy<1.20, unlike the Windows environment.yml's
+  # numpy=1.21.5 (a different, anaconda-channel win64 build) -- let the
+  # solver pick whatever numpy tensorflow-gpu actually needs here.
+  - tensorflow-gpu=2.6.*
+  # pinned here (not left to later layers) so numba/mkl (installed in a
+  # later --freeze-installed layer) can't pull a newer tbb that vtk=9.1
+  # then can't solve against
+  - tbb=2020.*

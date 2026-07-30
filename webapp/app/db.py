@@ -1,8 +1,11 @@
+import os
+
 from sqlalchemy import event
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import SQLModel, Session, create_engine, select
 
 from . import config
-from .models import Setting
+from .models import Setting, User
 
 engine = create_engine(f'sqlite:///{config.DB_PATH}', connect_args={'timeout': 30})
 
@@ -37,6 +40,9 @@ DEFAULT_SETTINGS = {
 _JOB_COLUMN_MIGRATIONS = [
     ('progress', "ALTER TABLE job ADD COLUMN progress INTEGER NOT NULL DEFAULT 0"),
     ('status_message', "ALTER TABLE job ADD COLUMN status_message TEXT"),
+    ('runtime_seconds', "ALTER TABLE job ADD COLUMN runtime_seconds REAL NOT NULL DEFAULT 0"),
+    ('stage_durations', "ALTER TABLE job ADD COLUMN stage_durations TEXT"),
+    ('config_path', "ALTER TABLE job ADD COLUMN config_path TEXT"),
 ]
 
 
@@ -59,6 +65,32 @@ def init_db():
             if existing is None:
                 session.add(Setting(key=key, value=value))
         session.commit()
+    _seed_admin_user()
+
+
+def _seed_admin_user():
+    '''
+    Optional non-interactive alternative to registering the first account
+    by hand through /register (which auto-promotes it to admin the same
+    way) -- mainly for `docker compose up` on a fresh volume, where there's
+    no browser open yet to do that. Only ever acts on an empty user table,
+    so it's a no-op on every startup after the first.
+    '''
+    email = os.environ.get('HEDI_WEB_ADMIN_EMAIL')
+    password = os.environ.get('HEDI_WEB_ADMIN_PASSWORD')
+    if not email or not password:
+        return
+    with Session(engine) as session:
+        if session.exec(select(User)).first() is not None:
+            return
+        from .security import hash_password  # deferred: security.py imports from .db
+        session.add(User(email=email, hashed_password=hash_password(password), is_admin=True))
+        try:
+            session.commit()
+        except IntegrityError:
+            # web and worker both call init_db() on startup and raced here;
+            # whichever lost just leaves the winner's row in place
+            session.rollback()
 
 
 def get_session():

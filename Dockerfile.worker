@@ -1,0 +1,87 @@
+# HEDI Web -- the GPU job worker (webapp/worker.py -> HEDI_main.hernia_analysis).
+#
+# Needs an NVIDIA GPU + the NVIDIA Container Toolkit on the Docker host
+# (`docker run --gpus all` / compose's `deploy.resources.reservations.devices`
+# below); the CUDA/cuDNN *runtime libraries* themselves come from conda
+# (environment.docker.yml), not from the base image or the host.
+#
+# KNOWN RISK SPOTS (untested here -- no GPU/Linux box available while
+# writing this; verify on a real machine before relying on it):
+#   - Whether conda-forge still solves tensorflow-gpu=2.6 + cudatoolkit=11.3
+#     for linux-64 (this stack is old; versions may need bumping).
+#   - PARAVIEW_URL below: Kitware's own download-redirect endpoint, but the
+#     exact filename must match a real published Linux release. Get the
+#     correct one from https://www.paraview.org/download/ if this 404s.
+FROM condaforge/mambaforge:24.3.0-0
+
+# Headless VTK/ParaView rendering (offscreen mesh screenshots, no display).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl ca-certificates \
+        libgl1 libglu1-mesa libxrender1 libxext6 libsm6 libxi6 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Headless (osmesa) ParaView 5.10.1 for Python 3.9, matching config_base.py's
+# Linux path_names['paraview'] = /opt/ParaView-5.10.1 -- used by
+# paraview_screenshot.py/x_ray.py for the result screenshots.
+ARG PARAVIEW_URL="https://www.paraview.org/paraview-downloads/download.php?submit=Download&version=v5.10&type=binary&os=Linux&downloadFile=ParaView-5.10.1-osmesa-MPI-Linux-Python3.9-x86_64.tar.gz"
+RUN mkdir -p /opt/ParaView-5.10.1 \
+    && curl -fL "$PARAVIEW_URL" -o /tmp/paraview.tar.gz \
+    && tar -xzf /tmp/paraview.tar.gz --strip-components=1 -C /opt/ParaView-5.10.1 \
+    && rm /tmp/paraview.tar.gz
+
+WORKDIR /app
+COPY environment.docker.yml ./environment.docker.yml
+
+# `docker build` has no GPU access (unlike `docker run --gpus`), so without
+# this conda can't see a real CUDA driver and refuses to solve in
+# tensorflow-gpu/cudatoolkit at all ("__cuda, which is missing on the
+# system"). This tells conda's solver to assume CUDA 11.3 is available, the
+# same way you'd build a GPU image on a CPU-only CI runner.
+ENV CONDA_OVERRIDE_CUDA=11.3
+
+# Split across several `mamba install` layers (each solving against the
+# already-fixed env from the previous one) rather than one big
+# `mamba env create` -- see environment.docker.yml for why.
+RUN mamba env create -f environment.docker.yml && conda clean -afy
+
+# --freeze-installed: without it, mamba is free to silently upgrade already
+# -installed packages (observed pulling tensorflow-gpu 2.6.2 -> 2.11.0 and
+# numpy far past what dipy=1.5 supports) to satisfy the new packages instead
+# of finding a solution that keeps the pinned deep-learning core in place.
+# No conda `opencv` here: its builds need a newer libprotobuf/hdf5 than a
+# frozen tensorflow-gpu=2.6.2 allows; hernia_helper.py only ever calls
+# cv2.resize(), so the pip wheel below covers it without that C++ chain.
+RUN mamba install -n biomedisa -y --freeze-installed \
+        scipy 'scikit-image=0.19.*' scikit-learn pandas matplotlib pillow \
+        h5py imagecodecs tifffile pydicom nibabel medpy numpy-stl \
+        networkx numba pyyaml requests python-dateutil tqdm \
+    && conda clean -afy
+
+RUN mamba install -n biomedisa -y --freeze-installed \
+        'dipy=1.5.*' 'vtk=9.1.*' 'itk=5.2.*' simpleitk mpi4py \
+    && conda clean -afy
+
+# numpy==1.19.5 (whatever conda actually resolved above) is pinned here too:
+# unlike `mamba install --freeze-installed`, plain pip has no notion of
+# "don't touch what's already there" and was observed silently upgrading it
+# to 2.0.2 to satisfy biomedisa/opencv-python-headless -- which would then
+# break dipy/tensorflow-gpu at runtime despite conda's own metadata still
+# claiming 1.19.5 is installed. Pinning it turns that into a visible
+# resolver error instead, if it ever recurs after a version bump above.
+RUN conda run -n biomedisa python -c "import numpy; print(numpy.__version__)" > /tmp/numpy_version.txt \
+    && conda run -n biomedisa pip install --no-cache-dir \
+        "numpy==$(cat /tmp/numpy_version.txt)" \
+        itk-core==5.2.0 itk-filtering==5.2.0 itk-numerics==5.2.0 itk-registration==5.2.0 \
+        biomedisa==25.7.1 sqlmodel opencv-python-headless
+
+# Repo root (HEDI_main.py, hernia_helper.py, create_mesh.py,
+# paraview_screenshot.py, x_ray.py, config_base.py, webapp/) -- data/ and
+# webapp/storage/ are excluded via .dockerignore (confidential/runtime state).
+COPY . .
+
+# without this, Python block-buffers stdout when it's not a TTY (always the
+# case under `docker logs`/compose) -- worker.py's print()/logging output
+# would sit in a buffer and never show up until the process exits
+ENV PYTHONUNBUFFERED=1
+
+ENTRYPOINT ["conda", "run", "--no-capture-output", "-n", "biomedisa", "python", "webapp/worker.py"]

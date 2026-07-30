@@ -9,12 +9,15 @@ GPU, so jobs are intentionally processed one at a time.
 
     python worker.py
 '''
+import json
 import logging
 import os
 import sys
 import time
 import traceback
 from datetime import datetime
+
+import yaml
 
 WEBAPP_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(WEBAPP_DIR)
@@ -27,59 +30,57 @@ from app.db import engine, init_db  # noqa: E402
 from app.models import Job, JobParameters, Series  # noqa: E402
 
 import HEDI_main  # noqa: E402
+import hernia_helper  # noqa: E402
 
 POLL_INTERVAL_SECONDS = 3
 
-# Verbatim substrings of the stage-banner lines hernia_analysis() logs (see
-# HEDI_main.py), mapped to a static, duration-weighted 0-100 progress range.
-# This is stage-level, not a true percentage: no finer per-iteration hook
-# reaches the logger passed into hernia_analysis (dipy's own registration
-# progress goes to a separate stdout logger, and biomedisa's deep_learning
-# has no progress callback), so weights are a rough estimate of relative
-# stage duration (segmentation and registration dominate runtime).
-STAGE_PROGRESS = [
-    (' Loading Data ', 0, 5, 'Loading data'),
-    (' Segmenting Labels ', 5, 45, 'Segmenting labels'),
-    (' Creating Masks ', 45, 55, 'Creating masks'),
-    (' Calculating Registration ', 55, 80, 'Calculating registration'),
-    (' Creating Meshes ', 80, 88, 'Creating meshes'),
-    (' Creating Screenshots ', 88, 93, 'Creating screenshots'),
-    (' Annotating images ', 93, 97, 'Annotating images'),
-    (' Arranging Results ', 97, 100, 'Arranging results'),
-]
+
+def sync_job_from_status(job_id: int, payload: dict):
+    '''hernia_helper.StatusReporter's on_update callback: mirrors its JSON
+    payload (see hernia_helper.StatusReporter) into the Job row so the web
+    UI can poll the database instead of the status file directly.'''
+    with Session(engine) as session:
+        job = session.get(Job, job_id)
+        if job is None:
+            return
+        job.progress = payload.get('overall_percent', job.progress)
+        job.status_message = payload.get('message', job.status_message)
+        job.runtime_seconds = payload.get('runtime_seconds', job.runtime_seconds)
+        job.stage_durations = json.dumps(payload.get('stage_durations', {}))
+        session.add(job)
+        session.commit()
 
 
-class JobProgressHandler(logging.Handler):
-    '''Updates Job.progress/status_message by matching STAGE_PROGRESS banners.'''
-
-    def __init__(self, job_id: int):
-        super().__init__()
-        self.job_id = job_id
-        self._stage = None
-
-    def emit(self, record):
-        message = record.getMessage()
-        for banner, start, _end, label in STAGE_PROGRESS:
-            if banner in message:
-                self._stage = (start, _end, label)
-                self._update(start, label)
-                return
-        if self._stage is not None:
-            start, end, label = self._stage
-            if ' Processing Rest ' in message:
-                self._update(start, f'{label} — Rest')
-            elif ' Processing Valsalva ' in message:
-                self._update(start + (end - start) // 2, f'{label} — Valsalva')
-
-    def _update(self, progress: int, status_message: str):
-        with Session(engine) as session:
-            job = session.get(Job, self.job_id)
-            if job is None:
-                return
-            job.progress = progress
-            job.status_message = status_message
-            session.add(job)
-            session.commit()
+def write_job_config(config_path: str, rest_dir: str, valsalva_dir: str, threshold: int,
+        params: JobParameters, output_dir: str, status_file: str):
+    '''Snapshot this run's full HEDI configuration as a YAML file in the same
+    format as demo_config.yaml -- lets an admin inspect/reproduce exactly
+    what a job ran with (e.g. `python HEDI_main.py --config job_N/config.yaml`
+    reruns it standalone, series dirs and all; only `patient_name`, which the
+    web app pins to `WebCase_{case_id}` instead of reading it from DICOM, and
+    `force`/`open_result`, which the web app always sets non-interactively,
+    aren't representable in the file format and would fall back to defaults).'''
+    config = {
+        'rest': rest_dir,
+        'valsalva': valsalva_dir,
+        'threshold': threshold,
+        'force': True,
+        'save_level': params.save_level,
+        'scaling': params.scaling,
+        'batch_size': params.batch_size,
+        'x_scale': params.x_scale,
+        'y_scale': params.y_scale,
+        'z_scale': params.z_scale,
+        'stride_size': params.stride_size,
+        'registration_iters': [int(x) for x in params.registration_iters.split(',')],
+        'registration_inv_iter': params.registration_inv_iter,
+        'output_dir': output_dir,
+        'status_file': status_file,
+    }
+    with open(config_path, 'w', encoding='utf-8') as f:
+        f.write('# Snapshot of the HEDI configuration used for this job -- see\n')
+        f.write('# demo_config.yaml (repo root) for a fully documented template.\n')
+        yaml.safe_dump(config, f, sort_keys=False)
 
 
 def reset_stale_jobs():
@@ -143,9 +144,26 @@ def run_job(job_id: int):
         params = session.get(JobParameters, job_id)
 
     logger, log_path = build_job_logger(job.case_id, job.id)
-    logger.addHandler(JobProgressHandler(job.id))
     logger.info(f'Starting job {job.id} for case {job.case_id}')
 
+    job_dir = os.path.join(WEBAPP_DIR, 'storage', 'cases', str(job.case_id), f'job_{job.id}')
+    os.makedirs(job_dir, exist_ok=True)
+    status_file_path = os.path.join(job_dir, 'status.json')
+    config_path = os.path.join(job_dir, 'config.yaml')
+
+    write_job_config(
+        config_path, rest_series.storage_dir, valsalva_series.storage_dir, job.threshold,
+        params, job_dir, status_file_path,
+    )
+    with Session(engine) as session:
+        job = session.get(Job, job_id)
+        job.config_path = config_path
+        session.add(job)
+        session.commit()
+
+    reporter = hernia_helper.StatusReporter(
+        status_file_path, on_update=lambda payload: sync_job_from_status(job_id, payload),
+    )
     registration_iters = [int(x) for x in params.registration_iters.split(',')]
 
     try:
@@ -166,6 +184,8 @@ def run_job(job_id: int):
             registration_inv_iter=params.registration_inv_iter,
             patient_name=f'WebCase_{job.case_id}',
             open_result=False,
+            output_dir=job_dir,
+            status_reporter=reporter,
         )
     except Exception:
         error_message = traceback.format_exc()

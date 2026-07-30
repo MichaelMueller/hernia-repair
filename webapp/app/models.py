@@ -43,9 +43,14 @@ class Job(SQLModel, table=True):
     threshold: int = 15
     # 'pending' | 'running' | 'done' | 'failed'
     status: str = 'pending'
-    # approximate, stage-weighted 0-100 (see worker.py STAGE_PROGRESS)
+    # approximate, stage-weighted 0-100 (see hernia_helper.STAGE_PROGRESS)
     progress: int = 0
     status_message: Optional[str] = None
+    # mirrors HEDI's status_file JSON (see hernia_helper.StatusReporter),
+    # pushed in live via its on_update callback (worker.py)
+    runtime_seconds: float = 0.0
+    stage_durations: Optional[str] = None  # JSON-encoded {stage_key: seconds}
+    config_path: Optional[str] = None  # YAML snapshot of this run's config
     created_at: datetime = Field(default_factory=datetime.utcnow)
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None

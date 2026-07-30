@@ -1,4 +1,5 @@
 import io
+import json
 import mimetypes
 import os
 import shutil
@@ -352,6 +353,10 @@ def job_status(
     job = session.get(Job, job_id)
     if job is None or job.case_id != case.id:
         raise HTTPException(status_code=404, detail='Job not found')
+    try:
+        stage_durations = json.loads(job.stage_durations) if job.stage_durations else {}
+    except ValueError:
+        stage_durations = {}
     return JSONResponse(
         {
             'status': job.status,
@@ -359,8 +364,25 @@ def job_status(
             'status_message': job.status_message,
             'error_message': job.error_message,
             'result_ready': job.status == 'done' and bool(job.result_dir),
+            'runtime_seconds': job.runtime_seconds,
+            'stage_durations': stage_durations,
+            'config_ready': bool(job.config_path and os.path.isfile(job.config_path)),
         }
     )
+
+
+@router.get('/cases/{case_id}/jobs/{job_id}/config')
+def job_config(
+    case_id: int,
+    job_id: int,
+    user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+):
+    case = _get_owned_case(session, case_id, user)
+    job = _get_owned_job(session, case, job_id)
+    if not job.config_path or not os.path.isfile(job.config_path):
+        raise HTTPException(status_code=404, detail='Config not available')
+    return FileResponse(job.config_path, filename=f'hedi_job_{job.id}_config.yaml')
 
 
 def _get_owned_job(session: Session, case: Case, job_id: int) -> Job:

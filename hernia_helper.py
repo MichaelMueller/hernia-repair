@@ -84,11 +84,20 @@ class StatusReporter:
         }
 
     Does nothing (no file, no thread) if `path` is None.
+
+    on_update(payload: dict), optional: called with the same dict written to
+    `path` every time it's (re)computed -- both on explicit update() calls
+    and on heartbeat writes. Lets an in-process caller (e.g. a web app's
+    worker process) mirror progress into its own store (e.g. a database row
+    for polling clients) without also having to poll the status file back
+    off disk. Exceptions raised by it are logged to stderr and otherwise
+    swallowed, so a caller's bug can never take down the pipeline itself.
     '''
 
-    def __init__(self, path, interval=3.0):
+    def __init__(self, path, interval=3.0, on_update=None):
         self.path = path
         self.interval = interval
+        self.on_update = on_update
         self._lock = threading.Lock()
         now = time.monotonic()
         now_iso = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -159,6 +168,12 @@ class StatusReporter:
         with open(tmp_path, 'w', encoding='utf-8') as f:
             json.dump(payload, f)
         os.replace(tmp_path, self.path)
+        if self.on_update is not None:
+            try:
+                self.on_update(payload)
+            except Exception:
+                import traceback
+                traceback.print_exc()
 
     def _heartbeat_loop(self):
         while not self._stop_event.wait(self.interval):

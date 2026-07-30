@@ -25,6 +25,7 @@
         {% if job.status in ('pending', 'running') %}
         <md-linear-progress class="job-progress" value="{{ job.progress / 100 }}"></md-linear-progress>
         <span class="job-status-message hint">{{ job.status_message or '' }}</span>
+        <span class="mono job-runtime hint">{{ '%d:%02d' % (job.runtime_seconds // 60, job.runtime_seconds % 60) }}</span>
         {% elif job.status == 'failed' %}
         <span class="error">{{ job.error_message }}</span>
         {% endif %}

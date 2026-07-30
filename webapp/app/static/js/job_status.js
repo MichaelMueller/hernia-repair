@@ -1,4 +1,11 @@
 (function () {
+  function formatRuntime(seconds) {
+    const total = Math.round(seconds || 0);
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
   // --- inline result image grid for completed jobs ---
   document.querySelectorAll('.job-results').forEach(async (container) => {
     const { caseId, jobId } = container.dataset;
@@ -42,8 +49,12 @@
 
       const progressBar = row.querySelector('.job-progress');
       const messageEl = row.querySelector('.job-status-message');
+      const runtimeEl = row.querySelector('.job-runtime');
+      const configLink = row.querySelector('.job-config-link');
       if (progressBar) progressBar.value = (data.progress || 0) / 100;
       if (messageEl) messageEl.textContent = data.status_message || '';
+      if (runtimeEl) runtimeEl.textContent = formatRuntime(data.runtime_seconds);
+      if (configLink && data.config_ready) configLink.hidden = false;
     } catch (e) {
       // transient network error; try again on the next tick
     }

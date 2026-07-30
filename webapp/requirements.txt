@@ -5,3 +5,6 @@ bcrypt
 python-multipart
 jinja2
 itsdangerous
+numpy
+pydicom
+Pillow

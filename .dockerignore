@@ -1,0 +1,28 @@
+.git
+.gitignore
+.dockerignore
+.env
+.claude/
+
+__pycache__/
+**/__pycache__/
+*.pyc
+*.log
+
+# a local config.py (see README.md) overrides config_base.py's paths -- it's
+# almost certainly Windows-specific (e.g. a custom Paraview install dir) and
+# would silently break config_base.py's correct Linux paths if copied in
+config.py
+
+# patient DICOM data, results, and the neural net weights -- confidential
+# and/or large; bind-mount data/neuralnet into the worker container at
+# runtime instead of baking it into the image (see docker-compose.yml)
+data/*
+!data/.gitkeep
+
+# webapp runtime state (DB, uploaded series, job outputs) -- lives in a
+# named volume at runtime, not in the image
+webapp/storage/*
+!webapp/storage/.gitkeep
+
+webapp/tools/node_modules/

@@ -1,0 +1,42 @@
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    ports:
+      - "8000:8000"
+    environment:
+      HEDI_WEB_STORAGE: /data
+      HEDI_WEB_SECRET_KEY: ${HEDI_WEB_SECRET_KEY:?set HEDI_WEB_SECRET_KEY in .env, see .env.example}
+      # optional: seeds this as the initial admin account on first startup
+      # (empty user table only) instead of registering by hand via /register
+      HEDI_WEB_ADMIN_EMAIL: ${HEDI_WEB_ADMIN_EMAIL:-}
+      HEDI_WEB_ADMIN_PASSWORD: ${HEDI_WEB_ADMIN_PASSWORD:-}
+    volumes:
+      - hedi_storage:/data
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    environment:
+      HEDI_WEB_STORAGE: /data
+    volumes:
+      - hedi_storage:/data
+      # the neural net weights are confidential/large -- not baked into the
+      # image (see .dockerignore), mount them from the host instead
+      - ./data/neuralnet:/app/data/neuralnet:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+volumes:
+  # shared between web and worker: app.db (SQLite, WAL mode), uploaded
+  # series, and each job's output_dir/status.json/config.yaml
+  hedi_storage:

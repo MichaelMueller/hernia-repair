@@ -8,3 +8,6 @@ config.py
 # webapp runtime data (DB, uploaded DICOMs, job logs)
 /webapp/storage/*
 !/webapp/storage/.gitkeep
+
+# docker-compose.yml env (contains HEDI_WEB_SECRET_KEY)
+.env
