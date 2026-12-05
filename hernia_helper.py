@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import shutil
+import sys
 import threading
 import time
 from datetime import datetime
@@ -71,6 +72,13 @@ class StatusReporter:
                                             # stage-level granularity
           "done": false,
           "error": null,                  # str(exception) once failed
+          "error_type": null,             # exception class name once failed,
+                                          # e.g. "ValueError", "SystemExit"
+          "warnings": [],                 # WARNING-level log messages, e.g.
+                                          # a Rest/Valsalva spacing mismatch
+          "result_dir": null,             # on success: the Evaluation_*
+                                          # directory with the result images
+          "result_files": [],             # on success: file names in it
           "started_at": "2026-07-29T12:00:00Z",
           "updated_at": "2026-07-29T12:05:23Z",
           "runtime_seconds": 323.4,         # elapsed since the run started
@@ -111,17 +119,23 @@ class StatusReporter:
             'overall_percent': 0,
             'done': False,
             'error': None,
+            'error_type': None,
+            'warnings': [],
+            'result_dir': None,
+            'result_files': [],
             'started_at': now_iso,
             'stage_started_at': now_iso,
         }
         self._stop_event = threading.Event()
         self._thread = None
         if self.path:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
             self._write()
             self._thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
             self._thread.start()
 
-    def update(self, stage=None, message=None, observation=None, overall_percent=None, done=None, error=None):
+    def update(self, stage=None, message=None, observation=None, overall_percent=None, done=None, error=None,
+            error_type=None, result_dir=None, result_files=None):
         if not self.path:
             return
         with self._lock:
@@ -134,7 +148,9 @@ class StatusReporter:
                 self._state['stage'] = stage
             if message is not None:
                 self._state['message'] = message
-            if observation is not None:
+            if observation is not None or stage is not None:
+                # a new stage starts without an observation until its
+                # "Processing Rest/Valsalva" line
                 self._state['observation'] = observation
             if overall_percent is not None:
                 self._state['overall_percent'] = overall_percent
@@ -142,13 +158,30 @@ class StatusReporter:
                 self._state['done'] = done
             if error is not None:
                 self._state['error'] = error
+            if error_type is not None:
+                self._state['error_type'] = error_type
+            if result_dir is not None:
+                self._state['result_dir'] = result_dir
+            if result_files is not None:
+                self._state['result_files'] = list(result_files)
             self._write_locked()
 
-    def close(self, done=True, error=None):
+    def add_warning(self, text):
+        if not self.path:
+            return
+        with self._lock:
+            self._state['warnings'] = self._state['warnings'] + [text]
+            self._write_locked()
+
+    def fail(self, exc):
+        '''Final update for a run that raised `exc`, then close().'''
+        self.close(done=True, error=str(exc) or type(exc).__name__, error_type=type(exc).__name__)
+
+    def close(self, done=True, error=None, error_type=None):
         '''Stop the heartbeat thread after a final update.'''
         if not self.path:
             return
-        self.update(done=done, error=error)
+        self.update(done=done, error=error, error_type=error_type)
         self._stop_event.set()
         if self._thread:
             self._thread.join(timeout=1)
@@ -164,10 +197,20 @@ class StatusReporter:
         payload['runtime_seconds'] = round(now - self._start_time, 1)
         payload['stage_runtime_seconds'] = round(now - self._stage_start_time, 1)
         payload['stage_durations'] = dict(self._stage_durations)
+        # a reader holding the file open (e.g. on a Windows host or bind
+        # mount) can make the replace fail briefly: retry, and never let a
+        # status write take down the pipeline or the heartbeat thread
         tmp_path = f'{self.path}.tmp'
-        with open(tmp_path, 'w', encoding='utf-8') as f:
-            json.dump(payload, f)
-        os.replace(tmp_path, self.path)
+        for attempt in range(10):
+            try:
+                with open(tmp_path, 'w', encoding='utf-8') as f:
+                    json.dump(payload, f)
+                os.replace(tmp_path, self.path)
+                break
+            except OSError as exc:
+                if attempt == 9:
+                    print(f'Could not write status file {self.path}: {exc}', file=sys.stderr)
+                time.sleep(0.05)
         if self.on_update is not None:
             try:
                 self.on_update(payload)
@@ -182,8 +225,9 @@ class StatusReporter:
 
 class StageProgressHandler(logging.Handler):
     '''Feeds a StatusReporter by pattern-matching STAGE_PROGRESS banners
-    logged by hernia_analysis(). Attach to the same logger passed into
-    hernia_analysis (or its default) alongside a StatusReporter.'''
+    logged by hernia_analysis(), and collects WARNING-level messages into
+    its `warnings`. Attach to the same logger passed into hernia_analysis
+    (or its default) alongside a StatusReporter.'''
 
     def __init__(self, reporter):
         super().__init__()
@@ -192,6 +236,9 @@ class StageProgressHandler(logging.Handler):
 
     def emit(self, record):
         message = record.getMessage()
+        if record.levelno >= logging.WARNING:
+            self.reporter.add_warning(' '.join(message.split()))
+            return
         for banner, key, start, _end, label_text in STAGE_PROGRESS:
             if banner in message:
                 self._stage = (start, _end, key, label_text)
@@ -206,6 +253,19 @@ class StageProgressHandler(logging.Handler):
                     observation='valsalva', overall_percent=start + (end - start) // 2,
                     message=f'{label_text} — Valsalva',
                 )
+
+
+def load_font(size):
+    '''Arial as on Windows, else the closest available font -- on Linux
+    (e.g. in the Docker image) there is no arial.ttf, so fall back to
+    Liberation Sans or the DejaVu Sans that matplotlib ships.'''
+    try:
+        return ImageFont.truetype("arial.ttf", size=size)
+    except OSError:
+        from matplotlib import font_manager
+        path = font_manager.findfont(font_manager.FontProperties(
+            family=['Arial', 'Liberation Sans', 'DejaVu Sans']))
+        return ImageFont.truetype(path, size=size)
 
 
 ###############################################################################
@@ -229,6 +289,11 @@ def ask_continue(force):
 
     if force:
         return True
+
+    # non-interactive (e.g. `docker compose run` without a TTY): nobody can
+    # answer, so stop instead of failing on input() with an EOFError
+    if not sys.stdin or not sys.stdin.isatty():
+        raise SystemExit('Rest/Valsalva mismatch (see warning above). Rerun with --force to continue anyway.')
 
     print(f'{"Do You want to continue [y] or close the application [n]?":^120}')
     user_input = input()
@@ -414,12 +479,13 @@ def create_patient_directory_auto(dcm_dir,main_folder,patient_name=None):
         # set patients directory
         ds = pydicom.filereader.dcmread(f'{dcm_dir}/{files[1]}')
         #PatientBirthDate = str(ds.PatientBirthDate)
-        if 'PatientName' in ds:
-            PatientName = str(ds.PatientName)
-        else:
+        PatientName = str(ds.PatientName).strip() if 'PatientName' in ds else ''
+        if not PatientName:
             day_string = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             PatientName = f'Patient_{day_string}'
-            PatientName = askstring(title='Anonymous dataset', prompt='Enter Patient Name:', initialvalue=PatientName)
+            # no Tk prompt when headless (e.g. in Docker): keep the default
+            if os.name == 'nt' or os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'):
+                PatientName = askstring(title='Anonymous dataset', prompt='Enter Patient Name:', initialvalue=PatientName)
     PatientName = PatientName.replace('Ü','Ue')
     PatientName = PatientName.replace('Ä','Ae')
     PatientName = PatientName.replace('Ö','Oe')
@@ -1006,7 +1072,7 @@ def annotate_displacement_image(observation, observation_dict, observation_paths
     # annotate the image
     area = observation_paths['displacement_areas'][threshold]
     draw = ImageDraw.Draw(img)
-    font = ImageFont.truetype("arial.ttf",size=20)
+    font = load_font(20)
     draw.text(xy=(img.width/2,0),
             text= (f'{observation}\n'
                    f'Unstable Abdominal Wall (Displacement > {threshold}mm)\n'
@@ -1037,7 +1103,7 @@ def annotate_strain_image(observation,observation_dict):
     img = Image.open(observation_dict['strain_png'])
     # annotate the imge
     draw = ImageDraw.Draw(img)
-    font = ImageFont.truetype("arial.ttf",size=20)
+    font = load_font(20)
     draw.text(xy=(img.width/2,0),
             text= (f'{observation}\n'
                    f'Strain\n'),
@@ -1240,7 +1306,7 @@ def annotate_crosssection(observation,observation_dict,layer):
     to_annotate = Image.open(observation_dict['crosssection'])
     # annotate the image
     draw = ImageDraw.Draw(to_annotate)
-    font = ImageFont.truetype("arial.ttf",size=18)
+    font = load_font(18)
     draw.text(xy=(to_annotate.width/2,0),
             text=(f'{observation}\n'
                   f'Hernia sac largest at Y = {(int(observation_dict["z_sh"]) - layer)*float(observation_dict["z_spacing"])}mm \n'
@@ -1340,7 +1406,7 @@ def annotate_label_image(observation, observation_dict, observation_paths):
     # write hernia dimensions on the image
     to_annotate = Image.open(observation_paths['labels_png'])
     draw = ImageDraw.Draw(to_annotate)
-    font = ImageFont.truetype("arial.ttf", size=18)
+    font = load_font(18)
     draw.text(xy=(to_annotate.width/2,0),
             text= (f'{observation}\n'
                    f'Hernia Width: {hernia_width}cm  |  Hernia Length: {hernia_length}cm  |  Hernia Area: {hernia_area}cm²\n'

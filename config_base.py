@@ -4,6 +4,7 @@ main     :   Main directory for result storage
 neuralnet:   Directory containing the neuralnetworks 
 paraview :   Directory containing the Paraview files
 multipath:   Txt file containing the File paths for multi automatic evaluation
+log      :   Debug log file (optional, default: data/Debug.log)
 '''
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -26,3 +27,10 @@ else:
         'paraview' : '/opt/ParaView-5.10.1',
         'multipath': BASE_DIR+'/data/Paths/Paths.txt',
     }
+
+# environment overrides, e.g. to point everything at /app/var in the Docker
+# image (see Dockerfile)
+for key, env_name in (('main', 'HEDI_RESULTS_DIR'), ('neuralnet', 'HEDI_NEURALNET_DIR'),
+                      ('paraview', 'HEDI_PARAVIEW_DIR'), ('log', 'HEDI_LOG_FILE')):
+    if os.environ.get(env_name):
+        path_names[key] = os.environ[env_name]

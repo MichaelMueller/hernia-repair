@@ -128,6 +128,40 @@ By default, results are stored under the directory configured in `config.py`/`co
 
 For a GUI wrapper: pass `-sf`/`--status_file PATH` (or `status_file:` in the config) to have HEDI write machine-readable JSON progress to that file at least every 3 seconds (stage key, translatable message, overall percent, done/error, plus per-stage and overall runtime) — see the `status_file` section of [`demo_config.yaml`](demo_config.yaml) for the exact schema.
 
+## __Docker (headless)__
+The `Dockerfile` builds a headless Linux image that runs `HEDI_main.py` once on one Rest/Valsalva pair and exits. It is meant as a back end that other tools (e.g. a separate web interface) can start per case and monitor through the `--status_file`. Requirements: an NVIDIA GPU and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/) on the Docker host.
+
+Everything the container reads or writes lives under `/app/var`. `docker-compose.yml` mounts these host directories there (configurable via `HEDI_INPUT_DIR`, `HEDI_OUTPUT_DIR`, `HEDI_NEURALNET_DIR`, `HEDI_LOG_DIR` in `.env`):
+
+| Host (default)    | Container             | Content                                                 |
+|-------------------|-----------------------|---------------------------------------------------------|
+| `./var/input`     | `/app/var/input` (ro) | DICOM data                                              |
+| `./var/output`    | `/app/var/output`     | results (`{patient_name}/Evaluation_*`), status files   |
+| `./var/neuralnet` | `/app/var/neuralnet`  | `img_hernie.h5`, downloaded on the first run if missing |
+| `./var/log`       | `/app/var/log`        | `Debug.log`                                             |
+
+Build the image and run a case. Arguments after the service name go straight to `HEDI_main.py`:
+```
+docker compose build
+docker compose run --rm hedi \
+    --base_dir /app/var/input/case_0001 \
+    --rest_series "Abdomen nativ" --valsalva_series "Valsalva" \
+    --patient_name case_0001 \
+    --status_file /app/var/output/case_0001/status.json
+```
+`--rest`/`--valsalva` (two directories with one series each) or `--config` work as well. Relative paths in a config file resolve against the config file's directory, so with the input mounted read-only, set `output_dir`/`status_file` in the config to absolute `/app/var/output/...` paths.
+
+Without a display, HEDI never opens a dialog: the series must be given up front, `--patient_name` (or the PatientName DICOM tag, else `Patient_<timestamp>`) names the result directory, and a Rest/Valsalva mismatch in spacing or slice count stops the run unless `--force` is passed. For the caller, a run reports back through:
+- the exit code: `0` on success, `1` on failure, `2` for invalid arguments, anything else if the process crashed (e.g. `139` for a segfault in the GPU stack). The exit code is authoritative;
+- the `--status_file` (written at least every 3 s): `stage`/`overall_percent` while running, `warnings` as they occur, and at the end `"done": true` with either `result_dir`/`result_files` (the `Evaluation_*` directory, as a container path under `/app/var/output`) or `error`/`error_type`;
+- stdout/stderr, the human-readable log.
+
+If HEDI crashes without reporting, the image's `docker-entrypoint.sh` still marks the status file as `"done": true` with `"error_type": "ProcessCrashed"` and the `exit_code`. Only if the whole container is killed (e.g. `docker kill`) does the file stay at `"done": false`: then `updated_at` stops advancing (it normally does every 3 s), and the caller should treat a file older than about 30 s as failed.
+
+The status file is replaced atomically, but on a Windows host a read can still briefly fail while it is being replaced, so retry a failed read.
+
+Inside the Docker Desktop/WSL2 VM on a 4 GB laptop GPU, TensorFlow only gets about 1.6 GB, which is not enough for the segmentation even with `--batch_size 1`. For a test run there, add `-e CUDA_VISIBLE_DEVICES=-1` to `docker compose run` to segment on the CPU instead (much slower).
+
 ## Authors
 * **Philipp D. Lösel**
 * **Jacob J. Relle**

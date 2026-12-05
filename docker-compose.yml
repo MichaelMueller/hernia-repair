@@ -1,32 +1,32 @@
+# HEDI as a one-shot container: each `docker compose run` analyses one
+# Rest/Valsalva pair of DICOM series and exits. Arguments after the service
+# name are passed straight to HEDI_main.py, e.g.
+#
+#   docker compose build
+#   docker compose run --rm hedi \
+#       --base_dir /app/var/input/case_0001 \
+#       --rest_series "Abdomen nativ" --valsalva_series "Valsalva" \
+#       --patient_name case_0001 \
+#       --status_file /app/var/output/case_0001/status.json
+#
+# or, with a config.yaml next to the DICOMs (relative paths in it resolve
+# against the config file's directory):
+#
+#   docker compose run --rm hedi --config /app/var/input/case_0001/config.yaml
+#
+# See README.md and demo_config.yaml for all options.
 services:
-  web:
-    build:
-      context: .
-      dockerfile: Dockerfile.web
-    ports:
-      - "8000:8000"
-    environment:
-      HEDI_WEB_STORAGE: /data
-      HEDI_WEB_SECRET_KEY: ${HEDI_WEB_SECRET_KEY:?set HEDI_WEB_SECRET_KEY in .env, see .env.example}
-      # optional: seeds this as the initial admin account on first startup
-      # (empty user table only) instead of registering by hand via /register
-      HEDI_WEB_ADMIN_EMAIL: ${HEDI_WEB_ADMIN_EMAIL:-}
-      HEDI_WEB_ADMIN_PASSWORD: ${HEDI_WEB_ADMIN_PASSWORD:-}
+  hedi:
+    build: .
+    image: hedi:latest
     volumes:
-      - hedi_storage:/data
-    restart: unless-stopped
-
-  worker:
-    build:
-      context: .
-      dockerfile: Dockerfile.worker
-    environment:
-      HEDI_WEB_STORAGE: /data
-    volumes:
-      - hedi_storage:/data
-      # the neural net weights are confidential/large -- not baked into the
-      # image (see .dockerignore), mount them from the host instead
-      - ./data/neuralnet:/app/data/neuralnet:ro
+      # input DICOMs, read-only (host directory configurable via .env)
+      - ${HEDI_INPUT_DIR:-./var/input}:/app/var/input:ro
+      # results ({patient_name}/Evaluation_*), status files, series cache
+      - ${HEDI_OUTPUT_DIR:-./var/output}:/app/var/output
+      # neural net weights: downloaded here on the first run if missing
+      - ${HEDI_NEURALNET_DIR:-./var/neuralnet}:/app/var/neuralnet
+      - ${HEDI_LOG_DIR:-./var/log}:/app/var/log
     deploy:
       resources:
         reservations:
@@ -34,9 +34,3 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
-    restart: unless-stopped
-
-volumes:
-  # shared between web and worker: app.db (SQLite, WAL mode), uploaded
-  # series, and each job's output_dir/status.json/config.yaml
-  hedi_storage:

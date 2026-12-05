@@ -40,6 +40,17 @@ valsalva: "Valsalva_Series"
 # valsalva_series resolution (option B above) under {output_dir}/_series_cache.
 # output_dir: "results"
 
+# patient_name (optional, string):
+# Name of the per-patient result directory, {output_dir}/{patient_name}/.
+# Default: the PatientName DICOM tag of the Rest series (or Patient_<timestamp>
+# if that is empty, e.g. for anonymized data).
+# patient_name: "case_0001"
+
+# open_result (optional, boolean, default true):
+# Open Combined_Results.png in the OS image viewer when done. Always off when
+# no display is available (e.g. in the Docker image).
+# open_result: false
+
 # status_file (optional, path):
 # If set, HEDI writes machine-readable JSON progress here at least every 3
 # seconds (and immediately on every stage change), for a GUI wrapper to poll
@@ -58,6 +69,13 @@ valsalva: "Valsalva_Series"
 #                                      // progress signal within a stage)
 #     "done": false,                  // true once finished (success OR error)
 #     "error": null,                  // str(exception) if the run failed
+#     "error_type": null,             // exception class name if it failed
+#     "warnings": [],                 // WARNING-level log messages, e.g. a
+#                                      // Rest/Valsalva spacing mismatch
+#     "result_dir": null,             // on success: absolute path of the
+#                                      // Evaluation_* directory
+#     "result_files": [],             // on success: file names in it, e.g.
+#                                      // "Combined_Results.png"
 #     "started_at": "2026-07-29T12:00:00Z",   // UTC, run start
 #     "updated_at": "2026-07-29T12:05:23Z",   // UTC; check freshness to
 #                                               // detect a hung/crashed

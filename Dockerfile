@@ -1,4 +1,5 @@
-# HEDI Web -- the GPU job worker (webapp/worker.py -> HEDI_main.hernia_analysis).
+# HEDI -- headless command-line image: runs HEDI_main.py on one Rest/Valsalva
+# pair of DICOM series and exits (see docker-compose.yml and README.md).
 #
 # Needs an NVIDIA GPU + the NVIDIA Container Toolkit on the Docker host
 # (`docker run --gpus all` / compose's `deploy.resources.reservations.devices`
@@ -39,6 +40,14 @@ COPY environment.docker.yml ./environment.docker.yml
 # same way you'd build a GPU image on a CPU-only CI runner.
 ENV CONDA_OVERRIDE_CUDA=11.3
 
+# tensorflow-base/cudatoolkit/cudnn are several hundred MB each: on a slow
+# line the default timeouts and parallel fetches end in "HTTP 000 CONNECTION
+# FAILED" after the solve already succeeded
+ENV CONDA_REMOTE_READ_TIMEOUT_SECS=900 \
+    CONDA_REMOTE_CONNECT_TIMEOUT_SECS=60 \
+    CONDA_REMOTE_MAX_RETRIES=10 \
+    CONDA_FETCH_THREADS=2
+
 # Split across several `mamba install` layers (each solving against the
 # already-fixed env from the previous one) rather than one big
 # `mamba env create` -- see environment.docker.yml for why.
@@ -51,15 +60,26 @@ RUN mamba env create -f environment.docker.yml && conda clean -afy
 # No conda `opencv` here: its builds need a newer libprotobuf/hdf5 than a
 # frozen tensorflow-gpu=2.6.2 allows; hernia_helper.py only ever calls
 # cv2.resize(), so the pip wheel below covers it without that C++ chain.
-RUN mamba install -n biomedisa -y --freeze-installed \
-        scipy 'scikit-image=0.19.*' scikit-learn pandas matplotlib pillow \
-        h5py imagecodecs tifffile pydicom nibabel medpy numpy-stl \
-        networkx numba pyyaml requests python-dateutil tqdm \
-    && conda clean -afy
+#
+# Retried up to 5 times: on a slow line mamba's downloader was observed to
+# time out ("Download error (28)"). Packages already downloaded stay in the
+# package cache (only cleaned once the install succeeded), so each retry
+# only fetches what is still missing. (`conda install` instead is no
+# option: its solver was observed to hang for over an hour with
+# --freeze-installed here.)
+RUN for i in 1 2 3 4 5; do \
+        mamba install -n biomedisa -y --freeze-installed \
+            scipy 'scikit-image=0.19.*' scikit-learn pandas matplotlib pillow \
+            h5py imagecodecs tifffile pydicom nibabel medpy numpy-stl \
+            networkx numba pyyaml requests python-dateutil tqdm \
+        && break; [ $i -lt 5 ] || exit 1; sleep 10; \
+    done && conda clean -afy
 
-RUN mamba install -n biomedisa -y --freeze-installed \
-        'dipy=1.5.*' 'vtk=9.1.*' 'itk=5.2.*' simpleitk mpi4py \
-    && conda clean -afy
+RUN for i in 1 2 3 4 5; do \
+        mamba install -n biomedisa -y --freeze-installed \
+            'dipy=1.5.*' 'vtk=9.1.*' 'itk=5.2.*' simpleitk mpi4py \
+        && break; [ $i -lt 5 ] || exit 1; sleep 10; \
+    done && conda clean -afy
 
 # numpy==1.19.5 (whatever conda actually resolved above) is pinned here too:
 # unlike `mamba install --freeze-installed`, plain pip has no notion of
@@ -72,16 +92,29 @@ RUN conda run -n biomedisa python -c "import numpy; print(numpy.__version__)" > 
     && conda run -n biomedisa pip install --no-cache-dir \
         "numpy==$(cat /tmp/numpy_version.txt)" \
         itk-core==5.2.0 itk-filtering==5.2.0 itk-numerics==5.2.0 itk-registration==5.2.0 \
-        biomedisa==25.7.1 sqlmodel opencv-python-headless
+        biomedisa==25.7.1 opencv-python-headless
 
 # Repo root (HEDI_main.py, hernia_helper.py, create_mesh.py,
-# paraview_screenshot.py, x_ray.py, config_base.py, webapp/) -- data/ and
-# webapp/storage/ are excluded via .dockerignore (confidential/runtime state).
+# paraview_screenshot.py, x_ray.py, config_base.py) -- data/, tmp/ and var/
+# are excluded via .dockerignore (patient data, results, neural net weights).
 COPY . .
 
+# Everything a run reads or writes lives under /app/var (mount a volume
+# there, see docker-compose.yml): input DICOMs, results, the neural net
+# weights (downloaded on first run if missing) and the debug log.
+ENV HEDI_RESULTS_DIR=/app/var/output \
+    HEDI_NEURALNET_DIR=/app/var/neuralnet \
+    HEDI_LOG_FILE=/app/var/log/Debug.log \
+    MPLBACKEND=Agg
+RUN mkdir -p /app/var/input /app/var/output /app/var/neuralnet /app/var/log
+
 # without this, Python block-buffers stdout when it's not a TTY (always the
-# case under `docker logs`/compose) -- worker.py's print()/logging output
-# would sit in a buffer and never show up until the process exits
+# case under `docker logs`/compose), so the progress log would only show up
+# once the run exits
 ENV PYTHONUNBUFFERED=1
 
-ENTRYPOINT ["conda", "run", "--no-capture-output", "-n", "biomedisa", "python", "webapp/worker.py"]
+# see docker-entrypoint.sh: marks the status file as failed if HEDI crashes
+ENV HEDI_STATUS_PATH_FILE=/tmp/hedi_status_path
+RUN sed -i 's/\r$//' /app/docker-entrypoint.sh && chmod +x /app/docker-entrypoint.sh
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
+CMD ["--help"]

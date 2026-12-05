@@ -73,6 +73,13 @@ def timedelta(start_time):
     formatted_time = "{:02}:{:02}:{:02}".format(delta.seconds // 3600, (delta.seconds // 60) % 60, delta.seconds % 60)
     return formatted_time
 
+def has_display():
+    '''False when running headless (e.g. in the Docker image), where the Tk
+    dialogs and opening the result image are not available.'''
+    if sys.platform in ("win32", "darwin"):
+        return True
+    return bool(os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
+
 def open_file(filename):
     if sys.platform == "win32":
         os.startfile(filename)
@@ -92,7 +99,9 @@ def config_logger(name='Timer'):
     s_handler.setLevel(logging.INFO)
     s_handler.setFormatter(formatter)
 
-    f_handler = logging.FileHandler(f'{config.BASE_DIR}/data/Debug.log')
+    log_file = config.path_names.get('log', f'{config.BASE_DIR}/data/Debug.log')
+    os.makedirs(os.path.dirname(log_file), exist_ok=True)
+    f_handler = logging.FileHandler(log_file)
     f_handler.setLevel(logging.DEBUG)
     f_handler.setFormatter(formatter)
 
@@ -196,6 +205,10 @@ def hernia_analysis(rest=None, valsalva=None, threshold=15,
     reporter = status_reporter or hernia_helper.StatusReporter(status_file)
     progress_handler = hernia_helper.StageProgressHandler(reporter)
     logger.addHandler(progress_handler)
+    # hernia_helper also warns via the root logger (e.g. slice count mismatch)
+    root_warning_handler = hernia_helper.StageProgressHandler(reporter)
+    root_warning_handler.setLevel(logging.WARNING)
+    logging.getLogger().addHandler(root_warning_handler)
     try:
         result = _run_hernia_analysis(
             rest=rest, valsalva=valsalva, threshold=threshold,
@@ -207,15 +220,17 @@ def hernia_analysis(rest=None, valsalva=None, threshold=15,
             patient_name=patient_name, open_result=open_result,
             output_dir=output_dir,
         )
-    except Exception as exc:
-        reporter.close(done=True, error=str(exc))
+    except BaseException as exc:  # also SystemExit, e.g. from ask_continue
+        reporter.fail(exc)
         raise
     else:
-        reporter.update(stage='done', message='Done', overall_percent=100)
+        reporter.update(stage='done', message='Done', overall_percent=100,
+                        result_dir=os.path.abspath(result), result_files=sorted(os.listdir(result)))
         reporter.close(done=True)
         return result
     finally:
         logger.removeHandler(progress_handler)
+        logging.getLogger().removeHandler(root_warning_handler)
 
 
 def _run_hernia_analysis(rest=None, valsalva=None, threshold=15,
@@ -582,6 +597,11 @@ if __name__ == "__main__":
                              '(stage key, message, observation, overall_percent, done, error, '
                              'started_at/updated_at, runtime_seconds, stage_durations, ...) '
                              '-- see hernia_helper.STAGE_PROGRESS for the stage keys. Unset disables this.')
+    parser.add_argument('-pn', '--patient_name', type=str, metavar='NAME', default=None,
+                        help='Name of the result directory, as {output_dir}/{patient_name}/Evaluation_*. '
+                             'Default: the PatientName DICOM tag of the Rest series')
+    parser.add_argument('--no_open', action='store_true', default=None,
+                        help='Do not open the combined result image when done (implied when no display is available)')
     parser.add_argument('-dd','--dicom_data', type=str, metavar='PATH', default=None,
                         help='Location of unstructured dicom data')
     parser.add_argument('-t', '--threshold', type=int, default=None,
@@ -643,10 +663,29 @@ if __name__ == "__main__":
     args.displacement_field = args.displacement_field or yaml_config.get('displacement_field')
     args.output_dir = args.output_dir or yaml_config.get('output_dir')
     args.status_file = args.status_file or yaml_config.get('status_file')
+    args.patient_name = args.patient_name or yaml_config.get('patient_name')
+
+    # tell docker-entrypoint.sh where the status file is, so it can mark it
+    # as failed if this process crashes without reporting
+    if args.status_file and os.environ.get('HEDI_STATUS_PATH_FILE'):
+        with open(os.environ['HEDI_STATUS_PATH_FILE'], 'w', encoding='utf-8') as f:
+            f.write(os.path.abspath(args.status_file))
+    open_result = yaml_config.get('open_result', True) and not args.no_open and has_display()
+
+    # headless (e.g. Docker): the interactive Tk fallbacks below can't work,
+    # so the input series must be fully specified up front
+    interactive = has_display()
+    if not interactive and not (args.rest and args.valsalva) \
+            and not (args.base_dir and args.rest_series and args.valsalva_series):
+        hernia_helper.StatusReporter(args.status_file).fail(ValueError(
+            'No display available: Rest and Valsalva series must be given'))
+        parser.error('no display available: pass --rest/--valsalva or '
+                     '--base_dir/--rest_series/--valsalva_series (or the same keys via --config)')
 
     # define Logger for debugging
     args.logger = config_logger()
-    tk.Tk().withdraw()
+    if interactive:
+        tk.Tk().withdraw()
 
     # console
     print(f'{" H E D I ":=^{consol_width}}')
@@ -684,23 +723,27 @@ if __name__ == "__main__":
         # waiting on the interactive directory dialogs -- are still running
         status_reporter = hernia_helper.StatusReporter(args.status_file)
 
-        # resolve Rest/Valsalva directories: explicit dirs > base_dir + series
-        # selectors (UID or SeriesDescription substring) > interactive dialogs
-        if not (args.rest and args.valsalva) and args.base_dir and args.rest_series and args.valsalva_series:
-            status_reporter.update(stage='resolving_series', message='Resolving series', overall_percent=0)
-            series_cache_dir = os.path.join(args.output_dir, '_series_cache') if args.output_dir else None
-            args.rest = hernia_helper.resolve_series_directory(args.base_dir, args.rest_series, work_dir=series_cache_dir)
-            args.valsalva = hernia_helper.resolve_series_directory(args.base_dir, args.valsalva_series, work_dir=series_cache_dir)
+        try:
+            # resolve Rest/Valsalva directories: explicit dirs > base_dir + series
+            # selectors (UID or SeriesDescription substring) > interactive dialogs
+            if not (args.rest and args.valsalva) and args.base_dir and args.rest_series and args.valsalva_series:
+                status_reporter.update(stage='resolving_series', message='Resolving series', overall_percent=0)
+                series_cache_dir = os.path.join(args.output_dir, '_series_cache') if args.output_dir else None
+                args.rest = hernia_helper.resolve_series_directory(args.base_dir, args.rest_series, work_dir=series_cache_dir)
+                args.valsalva = hernia_helper.resolve_series_directory(args.base_dir, args.valsalva_series, work_dir=series_cache_dir)
 
-        # load dicom data and build patient directory
-        if not (args.rest and args.valsalva):
-            status_reporter.update(stage='waiting_for_user_input', message='Waiting for user input', overall_percent=0)
-            main_folder = args.output_dir or config.path_names['main']
-            os.makedirs(main_folder, exist_ok=True)
-            first_level = hernia_helper.load_directorys(main_folder=main_folder, path_to_dir=args.dicom_data)
-            args.rest = askdirectory(initialdir=first_level, title=f'Select Rest Directory')
-            args.valsalva = askdirectory(initialdir=first_level, title=f'Select Valsalva Directory')
-            params['threshold'] = askinteger(title='Instability threshold', prompt='Threshold:', initialvalue=params['threshold'])
+            # load dicom data and build patient directory
+            if not (args.rest and args.valsalva):
+                status_reporter.update(stage='waiting_for_user_input', message='Waiting for user input', overall_percent=0)
+                main_folder = args.output_dir or config.path_names['main']
+                os.makedirs(main_folder, exist_ok=True)
+                first_level = hernia_helper.load_directorys(main_folder=main_folder, path_to_dir=args.dicom_data)
+                args.rest = askdirectory(initialdir=first_level, title=f'Select Rest Directory')
+                args.valsalva = askdirectory(initialdir=first_level, title=f'Select Valsalva Directory')
+                params['threshold'] = askinteger(title='Instability threshold', prompt='Threshold:', initialvalue=params['threshold'])
+        except BaseException as exc:
+            status_reporter.fail(exc)
+            raise
 
         # get time to measure execution time
         total_start_time = datetime.now()
@@ -710,6 +753,7 @@ if __name__ == "__main__":
             rest=args.rest, valsalva=args.valsalva,
             displacement_field=args.displacement_field,
             output_dir=args.output_dir, status_reporter=status_reporter,
+            patient_name=args.patient_name, open_result=open_result,
             logger=args.logger,
             **params,
         )

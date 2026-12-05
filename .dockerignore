@@ -15,14 +15,9 @@ __pycache__/
 config.py
 
 # patient DICOM data, results, and the neural net weights -- confidential
-# and/or large; bind-mount data/neuralnet into the worker container at
-# runtime instead of baking it into the image (see docker-compose.yml)
-data/*
-!data/.gitkeep
-
-# webapp runtime state (DB, uploaded series, job outputs) -- lives in a
-# named volume at runtime, not in the image
-webapp/storage/*
-!webapp/storage/.gitkeep
-
-webapp/tools/node_modules/
+# and/or large; mounted into the container at runtime under /app/var instead
+# of being baked into the image (see docker-compose.yml)
+data/
+tmp/
+var/
+webapp/

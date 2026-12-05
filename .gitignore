@@ -5,9 +5,10 @@ config.py
 /data/*
 !**/.gitkeep
 
-# webapp runtime data (DB, uploaded DICOMs, job logs)
-/webapp/storage/*
-!/webapp/storage/.gitkeep
-
-# docker-compose.yml env (contains HEDI_WEB_SECRET_KEY)
+# scratch files and runtime data (Docker input/output, neural net weights)
+/tmp/
+/var/
 .env
+
+# leftover runtime data (uploaded DICOM series, DB) of the removed web app
+/webapp/
