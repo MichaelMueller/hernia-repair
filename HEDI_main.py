@@ -350,6 +350,16 @@ def _run_hernia_analysis(rest=None, valsalva=None, threshold=15,
                     x_scale=x_scale, y_scale=y_scale, z_scale=z_scale,
                     stride_size=stride_size)['regular']
 
+        # free the network and its GPU memory before the next observation: biomedisa
+        # loads the model again for each call, and on a small GPU two copies do not fit
+        try:
+            import gc
+            import tensorflow as tf
+            tf.keras.backend.clear_session()
+            gc.collect()
+        except Exception:
+            pass
+
         # save result
         if save_level==2:
             save_data(observation_path[observation]['labels'], observation_dict[observation]['labels'])
